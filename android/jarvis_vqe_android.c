@@ -260,38 +260,226 @@ static int do_selftest(const char *preset, const char *models_dir) {
 
     size_t out_total = 0;
     float peak_vqe = 0.0f;
-    for (int f = 0; f < 10; f++) {
-        for (uint32_t i = 0; i < chunk; i++) {
-            float val = 0.15f * sinf(2.0f * (float)M_PI * 1000.0f * (float)(f * chunk + i) / (float)in_rate);
-            for (uint32_t c = 0; c < mics; c++) mic[(size_t)i * mics + c] = val;
+    float peak_ch[9] = {0}, peak_asr1[9] = {0};
+    double rms_sum_a[9] = {0}, rms_sum_b[9] = {0};
+    size_t cnt_a[9] = {0}, cnt_b[9] = {0};
+    float peak_after_ch6 = 0.0f;
+    uint64_t sample_idx = 0;
+
+    for (int phase = 0; phase < 3; phase++) {
+        if (phase == 1) {
+            if (vqe_set_vol) { void *e = vqe_set_vol(vqe, 0); if (e && vqe_err_free) vqe_err_free(e); }
+            if (vqe_set_asr) { void *e = vqe_set_asr(vqe, 1); if (e && vqe_err_free) vqe_err_free(e); }
+        } else if (phase == 2) {
+            if (vqe_set_asr) { void *e = vqe_set_asr(vqe, 0); if (e && vqe_err_free) vqe_err_free(e); }
+            if (vqe_set_vol) { void *e = vqe_set_vol(vqe, 5); if (e && vqe_err_free) vqe_err_free(e); }
         }
-        void *err = vqe_process(vqe, mic, (size_t)mics * chunk, spk ? spk : mic, (size_t)spks * chunk);
-        if (err) {
-            log_vqe_err("Process", err);
-            vqe_free(vqe);
-            free(mic);
-            free(spk);
-            return 3;
-        }
-        const float *out = NULL;
-        size_t n = 0;
-        err = vqe_get_out(vqe, 6, 0, &out, &n);
-        if (!err && out && n > 0) {
-            out_total += n;
-            for (size_t i = 0; i < n; i++) {
-                float a = fabsf(out[i]);
-                if (a > peak_vqe) peak_vqe = a;
+        for (int f = 0; f < 10; f++) {
+            for (uint32_t i = 0; i < chunk; i++, sample_idx++) {
+                float val = 0.15f * sinf(2.0f * (float)M_PI * 1000.0f * (float)sample_idx / (float)in_rate);
+                for (uint32_t c = 0; c < mics; c++) mic[(size_t)i * mics + c] = val;
             }
-        } else if (err && vqe_err_free) {
-            vqe_err_free(err);
+            void *err = vqe_process(vqe, mic, (size_t)mics * chunk, spk ? spk : mic, (size_t)spks * chunk);
+            if (err) {
+                log_vqe_err("Process", err);
+                vqe_free(vqe);
+                free(mic);
+                free(spk);
+                return 3;
+            }
+            for (unsigned int t = 2; t <= 8; t++) {
+                if (phase == 2 && t != 6) continue;
+                const float *out = NULL;
+                size_t n = 0;
+                err = vqe_get_out(vqe, t, 0, &out, &n);
+                if (!err && out && n > 0) {
+                    if (phase == 0 && t == 6) out_total += n;
+                    for (size_t i = 0; i < n; i++) {
+                        float a = fabsf(out[i]);
+                        if (phase == 0) {
+                            if (a > peak_ch[t]) peak_ch[t] = a;
+                            rms_sum_a[t] += (double)out[i] * (double)out[i];
+                            cnt_a[t]++;
+                            if (t == 6 && a > peak_vqe) peak_vqe = a;
+                        } else if (phase == 1) {
+                            if (a > peak_asr1[t]) peak_asr1[t] = a;
+                            rms_sum_b[t] += (double)out[i] * (double)out[i];
+                            cnt_b[t]++;
+                        } else if (phase == 2 && t == 6) {
+                            if (a > peak_after_ch6) peak_after_ch6 = a;
+                        }
+                    }
+                } else if (err && vqe_err_free) {
+                    vqe_err_free(err);
+                }
+            }
         }
     }
-    printf("{\"ok\":true,\"preset\":\"%s\",\"mics\":%u,\"spks\":%u,\"in_rate\":%u,\"out_rate\":%u,\"chunk\":%u,\"vqe_frames\":%zu,\"peak_vqe\":%.4f}\n",
-           chosen, mics, spks, in_rate, out_rate, chunk, out_total, peak_vqe);
+    printf("{\"ok\":true,\"preset\":\"%s\",\"mics\":%u,\"spks\":%u,\"in_rate\":%u,\"out_rate\":%u,\"chunk\":%u,"
+           "\"vqe_frames\":%zu,\"peak_vqe\":%.4f,\"peak_after_ch6\":%.4f,\"ch_a\":[",
+           chosen, mics, spks, in_rate, out_rate, chunk, out_total, peak_vqe, peak_after_ch6);
+    for (int t = 2; t <= 8; t++) {
+        double r = cnt_a[t] ? sqrt(rms_sum_a[t] / (double)cnt_a[t]) : -1.0;
+        printf("%s{\"t\":%d,\"peak\":%.4f,\"rms\":%.4f}", t > 2 ? "," : "", t, peak_ch[t], r);
+    }
+    printf("],\"ch_b\":[");
+    for (int t = 2; t <= 8; t++) {
+        double r = cnt_b[t] ? sqrt(rms_sum_b[t] / (double)cnt_b[t]) : -1.0;
+        printf("%s{\"t\":%d,\"peak\":%.4f,\"rms\":%.4f}", t > 2 ? "," : "", t, peak_asr1[t], r);
+    }
+    printf("]}\n");
     vqe_free(vqe);
     free(mic);
     free(spk);
     return (out_total > 0 && peak_vqe > 0.001f) ? 0 : 4;
+}
+
+static int do_diag(const char *preset, const char *models_dir) {
+    char chosen[64] = {0};
+    uint32_t mics = 0, spks = 0, in_rate = 0, out_rate = 0, chunk = 0;
+    void *vqe = init_vqe(preset, models_dir, chosen, sizeof(chosen), &mics, &spks, &in_rate, &out_rate, &chunk);
+    if (!vqe) {
+        fprintf(stderr, "{\"ok\":false,\"error\":\"init_vqe failed\"}\n");
+        return 1;
+    }
+    const unsigned int hw_ch = (mics > 8) ? mics : 8u;
+    int16_t *raw = malloc((size_t)chunk * 3u * hw_ch * sizeof(int16_t));
+    float *mic = malloc((size_t)chunk * mics * sizeof(float));
+    float *spk = spks ? calloc((size_t)chunk * spks, sizeof(float)) : NULL;
+    if (!raw || !mic || (spks && !spk)) return 2;
+
+    struct pcm_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.channels = hw_ch;
+    cfg.rate = 48000u;
+    cfg.period_size = chunk * 3u;
+    cfg.period_count = 4;
+    cfg.format = PCM_FORMAT_S16_LE;
+    uint32_t decim = 3u;
+    struct pcm *pcm = t_pcm_open(0, 1, PCM_IN, &cfg);
+    if (!pcm || !t_pcm_is_ready(pcm)) {
+        if (pcm) t_pcm_close(pcm);
+        cfg.rate = in_rate;
+        cfg.period_size = chunk;
+        decim = 1u;
+        pcm = t_pcm_open(0, 1, PCM_IN, &cfg);
+    }
+    if (!pcm || !t_pcm_is_ready(pcm)) {
+        fprintf(stderr, "{\"ok\":false,\"error\":\"pcm_open(0,1) failed\"}\n");
+        if (pcm) t_pcm_close(pcm);
+        vqe_free(vqe);
+        free(raw); free(mic); free(spk);
+        return 3;
+    }
+
+    double raw_sum[8] = {0};
+    double raw_peak[8] = {0};
+    uint64_t raw_cnt = 0;
+    double vqe0_sum[2] = {0}, vqe1_sum0 = 0;
+    double vqe0_peak[2] = {0}, vqe1_peak0 = 0;
+    uint64_t vqe0_cnt[2] = {0}, vqe1_cnt0 = 0;
+    const float inv16 = 1.0f / 32768.0f;
+
+    /* Пропускаем первые 4 чанка (~256 мс) — аппаратный стартовый щелчок PDM при открытии */
+    for (int w = 0; w < 4; w++) {
+        uint32_t hw_frames = chunk * decim;
+        unsigned int need = t_pcm_frames_to_bytes(pcm, hw_frames);
+        if (t_pcm_read(pcm, raw, need) != 0) break;
+    }
+
+    for (int phase = 0; phase < 2; phase++) {
+        if (phase == 1 && vqe_set_asr) {
+            void *err = vqe_set_asr(vqe, 1);
+            if (err && vqe_err_free) vqe_err_free(err);
+        }
+        for (int f = 0; f < 16; f++) {
+            uint32_t hw_frames = chunk * decim;
+            unsigned int need = t_pcm_frames_to_bytes(pcm, hw_frames);
+            if (t_pcm_read(pcm, raw, need) != 0) break;
+            if (phase == 0) {
+                for (uint32_t i = 0; i < hw_frames; i++) {
+                    for (unsigned int c = 0; c < 8 && c < hw_ch; c++) {
+                        double s = (double)raw[(size_t)i * hw_ch + c];
+                        raw_sum[c] += s * s;
+                        if (fabs(s) > raw_peak[c]) raw_peak[c] = fabs(s);
+                    }
+                }
+                raw_cnt += hw_frames;
+            }
+            if (decim == 3u) {
+                const float sc = inv16 / 3.0f;
+                for (uint32_t i = 0; i < chunk; i++) {
+                    size_t b0 = (size_t)(i * 3u + 0u) * hw_ch;
+                    size_t b1 = (size_t)(i * 3u + 1u) * hw_ch;
+                    size_t b2 = (size_t)(i * 3u + 2u) * hw_ch;
+                    for (uint32_t c = 0; c < mics; c++) {
+                        mic[(size_t)i * mics + c] = ((float)raw[b0 + c] + (float)raw[b1 + c] + (float)raw[b2 + c]) * sc;
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < chunk; i++) {
+                    for (uint32_t c = 0; c < mics; c++) {
+                        mic[(size_t)i * mics + c] = (float)raw[(size_t)i * hw_ch + c] * inv16;
+                    }
+                }
+            }
+            void *err = vqe_process(vqe, mic, (size_t)mics * chunk, spk ? spk : mic, (size_t)spks * chunk);
+            if (err) { log_vqe_err("Process", err); continue; }
+            const float *out = NULL;
+            size_t n = 0;
+            err = vqe_get_out(vqe, 6, 0, &out, &n);
+            if (!err && out && n > 0) {
+                for (size_t i = 0; i < n; i++) {
+                    double v = (double)out[i] * 32768.0;
+                    vqe0_sum[phase] += v * v;
+                    if (fabs(v) > vqe0_peak[phase]) vqe0_peak[phase] = fabs(v);
+                }
+                vqe0_cnt[phase] += n;
+            } else if (err && vqe_err_free) vqe_err_free(err);
+
+            if (phase == 0) {
+                const float *out1 = NULL;
+                size_t n1 = 0;
+                err = vqe_get_out(vqe, 1, 0, &out1, &n1);
+                if (!err && out1 && n1 > 0) {
+                    for (size_t i = 0; i < n1; i++) {
+                        double v = (double)out1[i] * 32768.0;
+                        vqe1_sum0 += v * v;
+                        if (fabs(v) > vqe1_peak0) vqe1_peak0 = fabs(v);
+                    }
+                    vqe1_cnt0 += n1;
+                } else if (err && vqe_err_free) vqe_err_free(err);
+            }
+        }
+    }
+
+    int32_t doa = -1;
+    uint32_t omni = 0;
+    uint8_t deg = 0;
+    if (vqe_get_doa) { void *e = vqe_get_doa(vqe, &doa); if (e && vqe_err_free) vqe_err_free(e); }
+    if (vqe_get_omni) { void *e = vqe_get_omni(vqe, &omni); if (e && vqe_err_free) vqe_err_free(e); }
+    if (vqe_is_degraded) { void *e = vqe_is_degraded(vqe, &deg); if (e && vqe_err_free) vqe_err_free(e); }
+    const float *hp = NULL;
+    size_t hn = 0;
+    if (vqe_get_health) { void *e = vqe_get_health(vqe, &hp, &hn); if (e && vqe_err_free) vqe_err_free(e); }
+
+    printf("{\"preset\":\"%s\",\"hw_rate\":%u,\"decim\":%u,\"raw_ch_rms\":[", chosen, cfg.rate, decim);
+    for (int c = 0; c < 8; c++) printf("%s%.1f", c ? "," : "", raw_cnt ? sqrt(raw_sum[c] / (double)raw_cnt) : 0.0);
+    printf("],\"raw_ch_peak\":[");
+    for (int c = 0; c < 8; c++) printf("%s%.0f", c ? "," : "", raw_peak[c]);
+    printf("],\"vqe0_rms_asr0\":%.1f,\"vqe0_peak_asr0\":%.1f,\"vqe0_rms_asr1\":%.1f,\"vqe0_peak_asr1\":%.1f,"
+           "\"vqe1_rms_asr0\":%.1f,\"vqe1_peak_asr0\":%.1f,\"degraded\":%s,\"omni_mic\":%u,\"doa_deg\":%d,\"health\":[",
+           vqe0_cnt[0] ? sqrt(vqe0_sum[0] / (double)vqe0_cnt[0]) : 0.0, vqe0_peak[0],
+           vqe0_cnt[1] ? sqrt(vqe0_sum[1] / (double)vqe0_cnt[1]) : 0.0, vqe0_peak[1],
+           vqe1_cnt0 ? sqrt(vqe1_sum0 / (double)vqe1_cnt0) : 0.0, vqe1_peak0,
+           deg ? "true" : "false", (unsigned)omni, (int)doa);
+    for (size_t i = 0; i < hn; i++) printf("%s%.3f", i ? "," : "", hp[i]);
+    printf("]}\n");
+
+    t_pcm_close(pcm);
+    vqe_free(vqe);
+    free(raw); free(mic); free(spk);
+    return 0;
 }
 
 /* ---------------- Speaker Loopback Thread + Visualizer SHM ---------------- */
@@ -574,22 +762,20 @@ static int16_t f32_to_s16(float x) {
 }
 
 static int send_pcm_f32(int fd, const struct sockaddr_un *dst, socklen_t dlen,
-                        const float *samples, size_t n, int muted) {
+                        const float *samples, size_t n, int muted,
+                        int16_t *carry, size_t *carry_len) {
     if (fd < 0 || n == 0) return 0;
-    int16_t pkt[160];
+    const float gain = 1.8f; /* +5 dB: делает тихую речь разборчивее, не задевая порог шума */
     int sent = 0;
-    for (size_t off = 0; off < n;) {
-        size_t c = (n - off < 160) ? (n - off) : 160;
-        if (muted) {
-            memset(pkt, 0, c * sizeof(int16_t));
-        } else {
-            for (size_t i = 0; i < c; i++) pkt[i] = f32_to_s16(samples[off + i]);
+    for (size_t i = 0; i < n; i++) {
+        carry[(*carry_len)++] = muted ? 0 : f32_to_s16(samples[i] * gain);
+        if (*carry_len == 160u) {
+            if (sendto(fd, carry, 160u * sizeof(int16_t), MSG_DONTWAIT | MSG_NOSIGNAL,
+                       (const struct sockaddr *)dst, dlen) > 0) {
+                sent = 1;
+            }
+            *carry_len = 0;
         }
-        if (sendto(fd, pkt, c * sizeof(int16_t), MSG_DONTWAIT | MSG_NOSIGNAL,
-                   (const struct sockaddr *)dst, dlen) > 0) {
-            sent = 1;
-        }
-        off += c;
     }
     return sent;
 }
@@ -615,9 +801,11 @@ int main(int argc, char **argv) {
     const char *mic_sock = DEFAULT_MIC_SOCK;
     const char *ctl_sock = DEFAULT_CTL_SOCK;
     int selftest = 0;
+    int diag = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--selftest") == 0) selftest = 1;
+        else if (strcmp(argv[i], "--diag") == 0) diag = 1;
         else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) preset = argv[++i];
         else if (strcmp(argv[i], "--models") == 0 && i + 1 < argc) models = argv[++i];
         else if (strcmp(argv[i], "--mic-sock") == 0 && i + 1 < argc) mic_sock = argv[++i];
@@ -631,6 +819,7 @@ int main(int argc, char **argv) {
     if (load_vqe() != 0) return 2;
     if (selftest) return do_selftest(preset, models);
     if (load_tinyalsa() != 0) return 2;
+    if (diag) return do_diag(preset, models);
 
     char chosen[64] = {0};
     uint32_t mics = 0, spks = 0, in_rate = 0, out_rate = 0, chunk = 0;
@@ -679,6 +868,9 @@ int main(int argc, char **argv) {
     uint32_t mic_hw_rate = in_rate;
     uint32_t mic_decim = 1u;
     int logged_mic = 0;
+    int mic_warmup = 0;
+    int16_t carry[160];
+    size_t carry_len = 0;
     const float inv16 = 1.0f / 32768.0f;
 
     while (!g_stop) {
@@ -715,6 +907,7 @@ int main(int argc, char **argv) {
                 usleep(250000);
                 continue;
             }
+            mic_warmup = 4;
             if (!logged_mic) {
                 fprintf(stderr, "jarvis-vqe-android: mic pcm_open(0,1) hw_rate=%u decim=%u\n", mic_hw_rate, mic_decim);
                 logged_mic = 1;
@@ -729,6 +922,10 @@ int main(int argc, char **argv) {
             t_pcm_close(mpcm);
             mpcm = NULL;
             usleep(50000);
+            continue;
+        }
+        if (mic_warmup > 0) {
+            mic_warmup--;
             continue;
         }
         st.frames++;
@@ -752,23 +949,9 @@ int main(int argc, char **argv) {
             }
         }
 
+        /* spk_f32 держим нулевым: Loopback datain на прошивке выставлен в PDMIN и отравляет AEC речью */
         if (spks > 0 && spk_f32) {
-            uint64_t now = mono_ms();
-            int fresh = 0;
-            pthread_mutex_lock(&ss.mu);
-            if (ss.updated_ms > 0 && now >= ss.updated_ms && (now - ss.updated_ms) < 200) {
-                memcpy(spk_snap, ss.pcm, (size_t)chunk * 2u * sizeof(int16_t));
-                fresh = 1;
-            }
-            pthread_mutex_unlock(&ss.mu);
-            if (fresh) {
-                for (uint32_t i = 0; i < chunk; i++) {
-                    spk_f32[(size_t)i * spks + 0] = (float)spk_snap[i * 2] * inv16;
-                    if (spks > 1) spk_f32[(size_t)i * spks + 1] = (float)spk_snap[i * 2 + 1] * inv16;
-                }
-            } else {
-                memset(spk_f32, 0, (size_t)chunk * spks * sizeof(float));
-            }
+            memset(spk_f32, 0, (size_t)chunk * spks * sizeof(float));
         }
 
         void *err = vqe_process(vqe, mic_f32, (size_t)mics * chunk,
@@ -782,7 +965,7 @@ int main(int argc, char **argv) {
         size_t vqe0_n = 0;
         err = vqe_get_out(vqe, 6, 0, &vqe0, &vqe0_n);
         if (!err && vqe0 && vqe0_n > 0 && vqe0_n <= 4096) {
-            if (send_pcm_f32(mic_fd, &mic_dst, mic_len, vqe0, vqe0_n, st.muted)) {
+            if (send_pcm_f32(mic_fd, &mic_dst, mic_len, vqe0, vqe0_n, st.muted, carry, &carry_len)) {
                 mark_seen(&seen_done, mic_sock, chosen, mics, spks, in_rate);
             }
         } else if (err && vqe_err_free) {
