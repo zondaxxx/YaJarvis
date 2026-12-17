@@ -1,0 +1,2 @@
+#!/system/bin/sh
+exec /product/bin/aaudio-sink --tts --rate "${1:-48000}" --channels 1
