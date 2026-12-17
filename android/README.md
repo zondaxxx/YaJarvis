@@ -21,8 +21,9 @@
    - `vqe-bridge` (`android/vqe-bridge-arm64`, `chmod 0755`)
    - `mini1-pcm` (`android/mini1-pcm`, `chmod 0755`)
    - `jarvisd-android.sh` (`android/jarvisd-android.sh`, `chmod 0755`)
+   - `wake.bin`, `oww.bin`, `wake_oww.bin` (из `models/`)
 4. Запустить:
    ```sh
    /system/bin/sh /data/opt/jarvisd/jarvisd-android.sh start
    ```
-5. Веб-панель доступна на `http://<IP-станции>:8080`.
+5. Веб-панель доступна на `http://<IP-станции>:8081` (порт `8080` занят штатным `maind`).

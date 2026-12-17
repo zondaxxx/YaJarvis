@@ -6,7 +6,7 @@ PATH=/product/bin:/system/bin:/system/xbin
 DATA_DIR="${JARVIS_DATA_DIR:-/data/opt/jarvisd}"
 RUN_DIR="${JARVIS_RUN_DIR:-/data/local/tmp/jarvisd}"
 MIC_SOCK="$RUN_DIR/mic.sock"
-LISTEN="${JARVIS_LISTEN:-:8080}"
+LISTEN="${JARVIS_LISTEN:-:8081}"
 DNS_PORT="${JARVIS_DNS_PORT:-18053}"
 
 mkdir -p "$DATA_DIR" "$RUN_DIR"
