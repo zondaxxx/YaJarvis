@@ -500,7 +500,7 @@
   "parameters": {
    "properties": {
     "action": {
-     "description": "Что сделать: lampa_movie (фильм/сериал в LAMPA, нужен query), spotify_dj (Моя волна Spotify), spotify_play (трек в Spotify, нужен query), spotify_control (op: play|pause|play_pause|next|prev|like), youtube_tv (видео в YouTube TV, нужен query), ytmusic_play (трек в локальном YouTube Music, нужен query), ytmusic_control (op: stop|next|prev), open_app (app: apple_tv|lampa|youtube_tv|spotify|yandex|screensaver), remote_key (key: up|down|left|right|ok|back|home|menu|play_pause|vol_up|vol_down|mute), remote_text (text), scene (scene: cinema|sleep|morning|work|pomodoro|weather), matrix (mode: auto|viz|info|text|icon|stock|off + text/icon/brightness/viz_style/ring_viz/ring_theme), ring_color (color: #RRGGBB или off, либо pattern), alert (text + sound: chime|tts|none)",
+     "description": "Что сделать: lampa_movie (фильм/сериал в LAMPA, нужен query), spotify_dj (Моя волна Spotify), spotify_play (трек в Spotify, нужен query), spotify_control (op: play|pause|play_pause|next|prev|like), youtube_tv (видео в YouTube TV, нужен query), ytmusic_play (трек в локальном YouTube Music, нужен query), ytmusic_control (op: stop|next|prev), open_app (app: apple_tv|lampa|youtube_tv|spotify|yandex|screensaver), remote_key (key: up|down|left|right|ok|back|home|menu|play_pause|vol_up|vol_down|mute), remote_text (text), scene (scene: cinema|sleep|morning|work|pomodoro|weather), matrix (mode: auto|face|viz|info|text|icon|stock|off + face_skin/jarvis_face/text/icon/brightness/viz_style/ring_viz/ring_theme), ring_color (color: #RRGGBB или off, либо pattern), alert (text + sound: chime|tts|none)",
      "enum": [
       "lampa_movie",
       "spotify_dj",
@@ -544,8 +544,16 @@
      "type": "string"
     },
     "mode": {
-     "description": "Режим LED-матрицы для matrix: auto, viz, info, text, icon, stock, off",
+     "description": "Режим LED-матрицы для matrix: auto, face, viz, info, text, icon, stock, off",
      "type": "string"
+    },
+    "face_skin": {
+     "description": "Скин лица Джарвиса на LED-матрице: classic, mochi, bubu, niko, lumi, nova, orbit, retro, aura",
+     "type": "string"
+    },
+    "jarvis_face": {
+     "description": "Показывать лицо на матрице во время диалога с Джарвисом: true/false",
+     "type": "boolean"
     },
     "icon": {
      "description": "Иконка матрицы: music, heart, smile, bolt, sun, moon",

@@ -68,6 +68,16 @@ pub fn station_intent(text: &str) -> bool {
 /// Быстрый локальный разбор команд Станции Макс (Spotify, LAMPA, YouTube TV, Apple TV)
 /// без ожидания delegation от live-модели.
 pub fn parse_station_fast(text: &str) -> Option<(serde_json::Value, &'static str)> {
+    let spotify_active = std::path::Path::new("/data/local/tmp/spotify_tv.active").exists();
+    let video_active = std::path::Path::new("/data/local/tmp/video_tv.active").exists();
+    parse_station_fast_with(text, spotify_active, video_active)
+}
+
+pub fn parse_station_fast_with(
+    text: &str,
+    spotify_active: bool,
+    video_active: bool,
+) -> Option<(serde_json::Value, &'static str)> {
     let n = strip_lead(&norm_text(text));
     if n.is_empty() {
         return None;
@@ -126,6 +136,89 @@ pub fn parse_station_fast(text: &str) -> Option<(serde_json::Value, &'static str
         if matches!(n.split_whitespace().next(), Some("включи" | "поставь" | "запусти" | "открой")) {
             return Some((serde_json::json!({"action": "tv", "op": "launch_spotify"}), "Spotify"));
         }
+    }
+
+    // Короткие голосовые команды управления медиаплеером без слова «спотифай».
+    let bare = n.strip_suffix(" пожалуйста").unwrap_or(&n).trim();
+    if video_active
+        && !spotify_active
+        && matches!(bare, "пауза" | "на паузу" | "поставь на паузу" | "поставь паузу")
+    {
+        return Some((
+            serde_json::json!({"action": "tv", "op": "remote_key", "key": "play_pause"}),
+            "ТВ пауза",
+        ));
+    }
+    if matches!(
+        bare,
+        "пауза"
+            | "на паузу"
+            | "поставь на паузу"
+            | "поставь паузу"
+            | "поставь музыку на паузу"
+            | "останови музыку"
+            | "выключи музыку"
+            | "выруби музыку"
+            | "стоп музыка"
+            | "стоп музыку"
+            | "останови трек"
+            | "выключи трек"
+    ) || (spotify_active && matches!(bare, "останови" | "выключи"))
+    {
+        return Some((serde_json::json!({"action": "spotify", "op": "pause"}), "Spotify пауза"));
+    }
+    if video_active
+        && !spotify_active
+        && matches!(bare, "продолжи" | "сними с паузы" | "убери паузу" | "играй")
+    {
+        return Some((
+            serde_json::json!({"action": "tv", "op": "remote_key", "key": "play_pause"}),
+            "ТВ продолжить",
+        ));
+    }
+    if matches!(
+        bare,
+        "продолжи музыку" | "возобнови музыку" | "сними с паузы" | "убери паузу" | "включи обратно"
+    ) || (spotify_active && matches!(bare, "продолжи" | "возобнови" | "играй" | "плей" | "play"))
+    {
+        return Some((serde_json::json!({"action": "spotify", "op": "play"}), "Spotify играй"));
+    }
+    if matches!(
+        bare,
+        "следующий трек"
+            | "следующая песня"
+            | "переключи трек"
+            | "переключи песню"
+            | "пропусти трек"
+            | "пропусти песню"
+            | "включи следующий трек"
+            | "включи следующую песню"
+    ) || (spotify_active
+        && matches!(
+            bare,
+            "дальше" | "следующий" | "следующая" | "переключи" | "скип" | "пропусти" | "next"
+        ))
+    {
+        return Some((serde_json::json!({"action": "spotify", "op": "next"}), "Spotify следующий"));
+    }
+    if matches!(
+        bare,
+        "предыдущий трек"
+            | "предыдущая песня"
+            | "верни трек"
+            | "верни предыдущий трек"
+            | "включи предыдущий трек"
+    ) || (spotify_active && matches!(bare, "предыдущий" | "предыдущая" | "назад" | "prev"))
+    {
+        return Some((
+            serde_json::json!({"action": "spotify", "op": "prev"}),
+            "Spotify предыдущий",
+        ));
+    }
+    if matches!(bare, "поставь лайк" | "добавь в любимые")
+        || (spotify_active && matches!(bare, "лайк" | "нравится" | "мне нравится"))
+    {
+        return Some((serde_json::json!({"action": "spotify", "op": "like"}), "Spotify лайк"));
     }
 
     if n.contains("apple tv") || n.contains("эпл тв") || n.split_whitespace().any(|w| w == "hume") {
@@ -749,5 +842,43 @@ mod tests {
         assert!(parse_station_fast("включи свет").is_none());
         assert!(parse_station_fast("выключи лампу в спальне").is_none());
         assert!(parse_station_fast("какая сегодня погода").is_none());
+    }
+
+    #[test]
+    fn parses_bare_media_transport_for_spotify_and_video_tv() {
+        assert_eq!(
+            parse_station_fast_with("пауза", false, false),
+            Some((serde_json::json!({"action": "spotify", "op": "pause"}), "Spotify пауза"))
+        );
+        assert_eq!(
+            parse_station_fast_with("Джарвис, поставь на паузу пожалуйста", true, false),
+            Some((serde_json::json!({"action": "spotify", "op": "pause"}), "Spotify пауза"))
+        );
+        assert_eq!(
+            parse_station_fast_with("выключи музыку", false, false),
+            Some((serde_json::json!({"action": "spotify", "op": "pause"}), "Spotify пауза"))
+        );
+        assert_eq!(
+            parse_station_fast_with("следующий трек", false, false),
+            Some((serde_json::json!({"action": "spotify", "op": "next"}), "Spotify следующий"))
+        );
+        assert_eq!(
+            parse_station_fast_with("дальше", true, false),
+            Some((serde_json::json!({"action": "spotify", "op": "next"}), "Spotify следующий"))
+        );
+        assert!(parse_station_fast_with("дальше", false, false).is_none());
+        assert_eq!(
+            parse_station_fast_with("продолжи", true, false),
+            Some((serde_json::json!({"action": "spotify", "op": "play"}), "Spotify играй"))
+        );
+        assert!(parse_station_fast_with("продолжи", false, false).is_none());
+        assert_eq!(
+            parse_station_fast_with("лайк", true, false),
+            Some((serde_json::json!({"action": "spotify", "op": "like"}), "Spotify лайк"))
+        );
+        assert_eq!(
+            parse_station_fast_with("пауза", false, true),
+            Some((serde_json::json!({"action": "tv", "op": "remote_key", "key": "play_pause"}), "ТВ пауза"))
+        );
     }
 }

@@ -487,6 +487,7 @@ impl St {
             }
             _ => {
                 let _ = std::fs::remove_file(JARVIS_LED_MARKER);
+                crate::max_expression::reset_file();
                 self.active_marker = None;
             }
         }
@@ -495,6 +496,7 @@ impl St {
     fn clear_active_marker(&mut self) {
         if self.active_marker.take().is_some() {
             let _ = std::fs::remove_file(JARVIS_LED_MARKER);
+            crate::max_expression::reset_file();
         }
     }
 

@@ -367,6 +367,62 @@
   flex: none;
 }
 
+.faceBlock {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg0);
+  border: 1px solid var(--line);
+}
+
+.faceGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 8px;
+}
+
+.faceBtn {
+  display: grid;
+  gap: 4px;
+  padding: 6px;
+  min-width: 0;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  background: var(--card);
+  color: var(--fg2);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color .14s, background-color .14s, transform .12s;
+}
+
+.faceBtn:hover:not(:disabled) {
+  border-color: var(--acc);
+  background: var(--raise);
+  color: var(--fg);
+}
+
+.faceBtn:active:not(:disabled) {
+  transform: scale(.97);
+}
+
+.faceBtn[aria-pressed="true"] {
+  border-color: var(--acc);
+  background: var(--acc-soft);
+  color: var(--acc-ink);
+  box-shadow: inset 0 0 0 1px var(--acc);
+}
+
+.faceBtn img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+  background: #090b10;
+}
+
 @media (max-width: 720px) {
   .hero {
     grid-template-columns: minmax(0, 1fr);

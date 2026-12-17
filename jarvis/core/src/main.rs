@@ -28,6 +28,7 @@ mod journal;
 mod led;
 mod led_pattern;
 mod llm;
+mod max_expression;
 mod mdns;
 mod gemini;
 mod gemini_pool;

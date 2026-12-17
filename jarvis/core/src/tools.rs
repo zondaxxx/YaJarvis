@@ -1863,8 +1863,8 @@ mod tests {
             json!({"action": "tv", "op": "launch_home"})
         );
         assert_eq!(
-            build_station_payload(&json!({"action": "matrix", "mode": "viz", "brightness": 180})).unwrap(),
-            json!({"action": "matrix", "op": "set", "mode": "viz", "brightness": 180})
+            build_station_payload(&json!({"action": "matrix", "mode": "face", "face_skin": "mochi", "brightness": 180})).unwrap(),
+            json!({"action": "matrix", "op": "set", "mode": "face", "face_skin": "mochi", "brightness": 180})
         );
         assert_eq!(
             build_station_payload(&json!({"action": "matrix", "mode": "off"})).unwrap(),
@@ -1973,11 +1973,14 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
             if !mode.is_empty() {
                 m.insert("mode".into(), json!(mode));
             }
-            for k in ["text", "icon", "viz_style", "ring_theme"] {
+            for k in ["text", "icon", "viz_style", "ring_theme", "face_skin"] {
                 let v = field(k);
                 if !v.is_empty() {
                     m.insert(k.into(), json!(v));
                 }
+            }
+            if let Some(jf) = a.get("jarvis_face").and_then(Value::as_bool) {
+                m.insert("jarvis_face".into(), json!(jf));
             }
             if let Some(br) = a.get("brightness").and_then(Value::as_i64) {
                 m.insert("brightness".into(), json!(br.clamp(16, 255)));

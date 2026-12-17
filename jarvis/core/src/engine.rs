@@ -2308,6 +2308,9 @@ impl Engine {
         let mut out = self.instructions_with_wake(s, p, phrase);
         if p.engine == "chatgpt" && !p.is_classic() {
             out += rules::CHATGPT_LIVE_DELEGATION_RULES;
+            if crate::web::station::is_available() {
+                out += rules::MAX_FACE_EXPRESSION_RULES;
+            }
         }
         out
     }
@@ -3782,6 +3785,13 @@ impl Engine {
             }
             if fastcmd::is_stop_all(&cmd) {
                 self.stop_voice("голосовая команда «стоп»");
+                if crate::web::station::is_available()
+                    && std::path::Path::new("/data/local/tmp/spotify_tv.active").exists()
+                {
+                    self.rt.spawn(async {
+                        let _ = crate::web::station::call_action(serde_json::json!({"action": "spotify", "op": "pause"})).await;
+                    });
+                }
             } else {
                 quiet();
                 if self.dismiss_timer(from) {

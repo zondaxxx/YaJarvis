@@ -26,6 +26,28 @@
     ["Белый", [255, 255, 255], styles.swWhite],
   ];
 
+  const FACES = [
+    ["classic", "Классика"],
+    ["mochi", "Mochi"],
+    ["bubu", "Bubu"],
+    ["niko", "Niko"],
+    ["lumi", "Lumi"],
+    ["nova", "Nova"],
+    ["orbit", "Orbit"],
+    ["retro", "Retro"],
+    ["aura", "Aura"],
+  ];
+
+  const FACE_MOODS = [
+    ["neutral", "Нейтральная"],
+    ["joy", "Радость"],
+    ["surprise", "Удивление"],
+    ["empathy", "Сочувствие"],
+    ["anger", "Злость"],
+  ];
+
+  const faceThumbs = import.meta.glob("./max-faces/*.png", { eager: true, import: "default", query: "?url" });
+
   let { data, busy, runAction, setBusyInput } = $props();
 
   let matrixTextDraft = $state(null);
@@ -46,6 +68,8 @@
   let tickOn = $derived(mx.track_ticker !== false);
   let nightOn = $derived(!!mx.night_enabled);
   let nightRingOn = $derived(mx.night_ring_off !== false);
+  let jarvisFaceOn = $derived(mx.jarvis_face !== false);
+  let faceSkin = $derived(mx.face_skin || "classic");
   let srcName = $derived(mx.audio_source === "airplay" ? "AirPlay играет" : mx.audio_source === "spotify" ? "Spotify играет" : "Тишина");
 
   async function toggleJarvisLed(event) {
@@ -199,7 +223,7 @@
       </div>
 
       <div class="seg">
-        {#each [["auto", "Авто-спектр"], ["info", "Инфо + часы"], ["viz", "Всегда спектр"], ["text", "Строка"], ["icon", "Иконка"], ["stock", "Сток"]] as [mId, mLbl]}
+        {#each [["auto", "Авто-спектр"], ["face", "Лицо"], ["info", "Инфо + часы"], ["viz", "Всегда спектр"], ["text", "Строка"], ["icon", "Иконка"], ["stock", "Сток"]] as [mId, mLbl]}
           <button
             type="button"
             class:on={(mx.mode || "auto") === mId}
@@ -207,6 +231,48 @@
             onclick={() => void runAction({ action: "matrix", op: "set", mode: mId })}
           >{mLbl}</button>
         {/each}
+      </div>
+
+      <div class={styles.faceBlock}>
+        <div class="row">
+          <label class="sw">
+            <input
+              type="checkbox"
+              checked={jarvisFaceOn}
+              disabled={busy}
+              onchange={(e) => void runAction({ action: "matrix", op: "set", jarvis_face: e.currentTarget.checked })}
+            />
+            <span class="tr"></span>
+            <span>Лицо на матрице во время диалога с Джарвисом</span>
+          </label>
+        </div>
+
+        <div class={styles.faceGrid}>
+          {#each FACES as [fKey, fName] (fKey)}
+            <button
+              type="button"
+              class={styles.faceBtn}
+              aria-pressed={faceSkin === fKey}
+              disabled={busy}
+              onclick={() => void runAction({ action: "matrix", op: "set", face_skin: fKey })}
+            >
+              <img src={faceThumbs[`./max-faces/${fKey}.png`]} width="150" height="96" alt={fName} />
+              <span>{fName}</span>
+            </button>
+          {/each}
+        </div>
+
+        <div class={styles.chips}>
+          <span class="meta">Тест эмоции:</span>
+          {#each FACE_MOODS as [mId, mLbl] (mId)}
+            <button
+              type="button"
+              class={styles.chipBtn}
+              disabled={busy}
+              onclick={() => void runAction({ action: "matrix", op: "face_preview", face_mood: mId, duration: 4 })}
+            >{mLbl}</button>
+          {/each}
+        </div>
       </div>
 
       <div class={styles.chips}>

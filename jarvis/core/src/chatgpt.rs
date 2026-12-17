@@ -3,6 +3,7 @@
 
 use crate::{
     journal::Journal,
+    max_expression::{Expression, ExpressionStream},
     plugins::{BoxFut, Host, Runtime},
     session::{Dialog, Session, queue_mic, take_mic},
     settings::{BACKEND_MODELS, Profile},
@@ -97,6 +98,7 @@ pub struct ChatGptSession {
     first_audio:AtomicBool,
     /// Тайминги текущей реплики: конец фразы хозяина, первый текст ответа, был ли уже голос.
     turn:Mutex<TurnTiming>,
+    max_face: bool,
     last_input: Mutex<Option<Instant>>,
     proxy: Option<Arc<crate::vpn::Proxy>>,
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
@@ -133,7 +135,9 @@ impl ChatGptSession {
             cancelled: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
-            created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
+            created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),
+            max_face: crate::web::station::is_available(),
+            last_input:Mutex::default(),
             proxy: o.proxy,
             last_failure: Mutex::new(None),
         });
@@ -334,6 +338,56 @@ struct TurnTiming {
     user_at: Option<Instant>,
     bot_at: Option<Instant>,
     voice_logged: bool,
+    expression: Expression,
+    expression_stream: ExpressionStream,
+    expression_explicit: bool,
+    expression_turn: i64,
+    next_turn_id: i64,
+    request_expression: Option<Expression>,
+}
+
+impl TurnTiming {
+    fn show_expression(&mut self, expression: Expression) {
+        if self.expression != expression {
+            self.expression = expression;
+            expression.send();
+        }
+    }
+
+    fn update_request_expression(&mut self, id: i64, text: &str) {
+        if id == 0 {
+            return;
+        }
+        if self.expression_turn != id {
+            self.expression_turn = id;
+            self.expression_stream = ExpressionStream::default();
+            self.expression_explicit = false;
+            self.request_expression = None;
+            self.expression = Expression::Neutral;
+            Expression::Neutral.send();
+        }
+        if self.request_expression.is_none() && !self.expression_explicit {
+            let expression = Expression::from_request(text);
+            if expression != Expression::Neutral {
+                self.request_expression = Some(expression);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn streamed_request_sets_expression_and_next_turn_resets_it() {
+    let mut turn = TurnTiming::default();
+    turn.update_request_expression(1, "Расскажи что-нибудь сме");
+    assert_eq!(turn.expression, Expression::Neutral);
+    turn.update_request_expression(1, "Расскажи что-нибудь смешное про кота");
+    assert_eq!(turn.request_expression, Some(Expression::Joy));
+    assert_eq!(turn.expression, Expression::Neutral);
+    turn.update_request_expression(2, "Расскажи, как устроен Bluetooth");
+    assert_eq!(turn.expression, Expression::Neutral);
+    turn.update_request_expression(2, "Расскажи какую-нибудь грустную историю");
+    assert_eq!(turn.request_expression, Some(Expression::Empathy));
 }
 
 /// Событие голосовой сессии от плагина chatgpt.
@@ -347,17 +401,63 @@ pub fn module_voice_event(p: Value) {
     }
     let text = value.as_str().unwrap_or("");
     match kind {
-        "speech_started" => s.dialog.heard_input(Instant::now()),
+        "speech_started" => {
+            if s.max_face {
+                let mut turn = s.turn.lock().unwrap();
+                turn.next_turn_id += 1;
+                let tid = turn.next_turn_id;
+                turn.update_request_expression(tid, "");
+            }
+            s.dialog.heard_input(Instant::now());
+        }
         "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
-            *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
+            {
+                let mut turn = s.turn.lock().unwrap();
+                turn.user_at = Some(Instant::now());
+                turn.bot_at = None;
+                turn.voice_logged = false;
+                if s.max_face {
+                    let tid = if turn.next_turn_id == 0 {
+                        turn.next_turn_id = 1;
+                        1
+                    } else {
+                        turn.next_turn_id
+                    };
+                    turn.update_request_expression(tid, text);
+                }
+            }
             s.dialog.on_user_final(text)
         }
-        "user" => s.dialog.on_user(text),
+        "user" => {
+            if s.max_face {
+                let mut turn = s.turn.lock().unwrap();
+                let tid = if turn.next_turn_id == 0 {
+                    turn.next_turn_id = 1;
+                    1
+                } else {
+                    turn.next_turn_id
+                };
+                turn.update_request_expression(tid, text);
+            }
+            s.dialog.on_user(text);
+        }
         "bot" => {
             {
                 let mut turn = s.turn.lock().unwrap();
                 if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
                     turn.bot_at = Some(Instant::now());
+                }
+                if s.max_face {
+                    let hint = turn.request_expression.unwrap_or_default();
+                    let observed = turn.expression_stream.observe(text, hint);
+                    let expression = if turn.expression_explicit && observed != Expression::Neutral {
+                        hint
+                    } else {
+                        observed
+                    };
+                    if expression != Expression::Neutral {
+                        turn.show_expression(expression);
+                    }
                 }
             }
             s.dialog.on_bot(text)
@@ -442,6 +542,16 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let task = params.get("task").or(params.get("Task")).and_then(Value::as_str).unwrap_or("");
     let s = SESSIONS.lock().unwrap().get(id).and_then(Weak::upgrade).ok_or("session closed")?;
     let brain = s.brain.clone().ok_or("brain unavailable")?;
+    let (expression, task) = if s.max_face {
+        Expression::from_delegation(task)
+    } else {
+        (None, task)
+    };
+    if let Some(expression) = expression {
+        let mut turn = s.turn.lock().unwrap();
+        turn.expression_explicit = true;
+        turn.request_expression = Some(expression);
+    }
     let raw_task = task.to_string();
     let user_text = s.dialog.utterance().1;
     let full_task = s.with_history(task);
