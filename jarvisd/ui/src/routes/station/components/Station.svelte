@@ -63,7 +63,7 @@
   let editing = $state(false);
   let cmdText = $state("");
 
-  let online = $derived(data?.online === true);
+  let online = $derived(data?.online === true || (data?.available !== false && Boolean(data?.device)));
   let dev = $derived(data?.device || {});
   let al = $derived(data?.alice || {});
   let ring = $derived(data?.ring || {});

@@ -75,6 +75,7 @@ async fn fetch_status_with(base: &str, token: &str) -> Result<Value, String> {
     }
     if let Some(obj) = val.as_object_mut() {
         obj.entry("available").or_insert(Value::Bool(true));
+        obj.entry("online").or_insert(Value::Bool(true));
     }
     Ok(val)
 }
@@ -200,7 +201,7 @@ mod tests {
                     if !ok_tok {
                         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad token"})));
                     }
-                    (StatusCode::OK, Json(json!({"online": true, "device": {"model": "Max"}})))
+                    (StatusCode::OK, Json(json!({"device": {"model": "Max"}})))
                 }),
             )
             .route(
