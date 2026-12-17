@@ -334,6 +334,74 @@ static int do_selftest(const char *preset, const char *models_dir) {
     return (out_total > 0 && peak_vqe > 0.001f) ? 0 : 4;
 }
 
+static const uint32_t STATION_MAX_MIC_MAP[7] = {3, 4, 5, 0, 1, 2, 6};
+
+#define DECIM_TAPS 21
+
+typedef struct {
+    float coeff[DECIM_TAPS];
+    float hist[8][DECIM_TAPS];
+    uint32_t pos[8];
+} decim3_fir_t;
+
+static void decim3_fir_init(decim3_fir_t *d) {
+    memset(d, 0, sizeof(*d));
+    const double fc = 7200.0 / 48000.0;
+    const int center = (DECIM_TAPS - 1) / 2;
+    double sum = 0.0;
+    for (int i = 0; i < DECIM_TAPS; i++) {
+        int m = i - center;
+        double s = (m == 0) ? (2.0 * fc) : (sin(2.0 * M_PI * fc * (double)m) / (M_PI * (double)m));
+        double w = 0.42 - 0.5 * cos(2.0 * M_PI * (double)i / (double)(DECIM_TAPS - 1))
+                        + 0.08 * cos(4.0 * M_PI * (double)i / (double)(DECIM_TAPS - 1));
+        d->coeff[i] = (float)(s * w);
+        sum += (double)d->coeff[i];
+    }
+    if (sum > 0.0) {
+        float inv_sum = (float)(1.0 / sum);
+        for (int i = 0; i < DECIM_TAPS; i++) d->coeff[i] *= inv_sum;
+    }
+}
+
+static void decim3_fir_chunk(decim3_fir_t *d, const int16_t *raw, uint32_t hw_ch,
+                             uint32_t chunk, uint32_t mics, float *mic_out) {
+    const float inv16 = 1.0f / 32768.0f;
+    uint32_t nch = (mics <= 8u) ? mics : 8u;
+    for (uint32_t i = 0; i < chunk; i++) {
+        size_t base = (size_t)(i * 3u) * hw_ch;
+        for (uint32_t c = 0; c < nch; c++) {
+            uint32_t p = d->pos[c];
+            for (uint32_t k = 0; k < 3u; k++) {
+                d->hist[c][p] = (float)raw[base + (size_t)k * hw_ch + c] * inv16;
+                p++;
+                if (p == DECIM_TAPS) p = 0;
+            }
+            d->pos[c] = p;
+            float acc = 0.0f;
+            for (int t = 0; t < DECIM_TAPS; t++) {
+                uint32_t idx = (p + DECIM_TAPS - 1u - (uint32_t)t) % DECIM_TAPS;
+                acc += d->hist[c][idx] * d->coeff[t];
+            }
+            uint32_t dst_ch = (mics == 7u) ? STATION_MAX_MIC_MAP[c] : c;
+            mic_out[(size_t)i * mics + dst_ch] = acc;
+        }
+        for (uint32_t c = nch; c < mics; c++) {
+            mic_out[(size_t)i * mics + c] = 0.0f;
+        }
+    }
+}
+
+static void mic_map_1x_chunk(const int16_t *raw, uint32_t hw_ch,
+                             uint32_t chunk, uint32_t mics, float *mic_out) {
+    const float inv16 = 1.0f / 32768.0f;
+    for (uint32_t i = 0; i < chunk; i++) {
+        for (uint32_t c = 0; c < mics; c++) {
+            uint32_t dst_ch = (mics == 7u && c < 7u) ? STATION_MAX_MIC_MAP[c] : c;
+            mic_out[(size_t)i * mics + dst_ch] = (float)raw[(size_t)i * hw_ch + c] * inv16;
+        }
+    }
+}
+
 static int do_diag(const char *preset, const char *models_dir) {
     char chosen[64] = {0};
     uint32_t mics = 0, spks = 0, in_rate = 0, out_rate = 0, chunk = 0;
@@ -378,13 +446,17 @@ static int do_diag(const char *preset, const char *models_dir) {
     double vqe0_sum[2] = {0}, vqe1_sum0 = 0;
     double vqe0_peak[2] = {0}, vqe1_peak0 = 0;
     uint64_t vqe0_cnt[2] = {0}, vqe1_cnt0 = 0;
-    const float inv16 = 1.0f / 32768.0f;
+    decim3_fir_t fir;
+    decim3_fir_init(&fir);
 
-    /* Пропускаем первые 4 чанка (~256 мс) — аппаратный стартовый щелчок PDM при открытии */
+    /* Пропускаем первые 4 чанка (~256 мс) — аппаратный стартовый щелчок PDM при открытии + разогрев FIR */
     for (int w = 0; w < 4; w++) {
         uint32_t hw_frames = chunk * decim;
         unsigned int need = t_pcm_frames_to_bytes(pcm, hw_frames);
         if (t_pcm_read(pcm, raw, need) != 0) break;
+        if (decim == 3u) {
+            decim3_fir_chunk(&fir, raw, hw_ch, chunk, mics, mic);
+        }
     }
 
     for (int phase = 0; phase < 2; phase++) {
@@ -407,21 +479,9 @@ static int do_diag(const char *preset, const char *models_dir) {
                 raw_cnt += hw_frames;
             }
             if (decim == 3u) {
-                const float sc = inv16 / 3.0f;
-                for (uint32_t i = 0; i < chunk; i++) {
-                    size_t b0 = (size_t)(i * 3u + 0u) * hw_ch;
-                    size_t b1 = (size_t)(i * 3u + 1u) * hw_ch;
-                    size_t b2 = (size_t)(i * 3u + 2u) * hw_ch;
-                    for (uint32_t c = 0; c < mics; c++) {
-                        mic[(size_t)i * mics + c] = ((float)raw[b0 + c] + (float)raw[b1 + c] + (float)raw[b2 + c]) * sc;
-                    }
-                }
+                decim3_fir_chunk(&fir, raw, hw_ch, chunk, mics, mic);
             } else {
-                for (uint32_t i = 0; i < chunk; i++) {
-                    for (uint32_t c = 0; c < mics; c++) {
-                        mic[(size_t)i * mics + c] = (float)raw[(size_t)i * hw_ch + c] * inv16;
-                    }
-                }
+                mic_map_1x_chunk(raw, hw_ch, chunk, mics, mic);
             }
             void *err = vqe_process(vqe, mic, (size_t)mics * chunk, spk ? spk : mic, (size_t)spks * chunk);
             if (err) { log_vqe_err("Process", err); continue; }
@@ -700,11 +760,12 @@ static void poll_ctl(int ctl_fd, ctl_state_t *st) {
         ssize_t n = recvfrom(ctl_fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&src, &slen);
         if (n <= 0) break;
         buf[n] = '\0';
-        if (strstr(buf, "\"volume\"")) {
-            const char *p = strstr(buf, "\"level\"");
-            if (p) p = strchr(p, ':');
+        if (strncmp(buf, "VOL ", 4) == 0 || strstr(buf, "\"volume\"")) {
+            const char *p = strncmp(buf, "VOL ", 4) == 0 ? buf + 4 : strstr(buf, "\"level\"");
+            if (p && *p == '"') p = strchr(p, ':');
+            while (p && (*p == ':' || *p == ' ')) p++;
             if (p) {
-                int lvl = atoi(p + 1);
+                int lvl = atoi(p);
                 if (lvl < 0) lvl = 0;
                 if (lvl > 10) lvl = 10;
                 st->volume = lvl;
@@ -713,18 +774,23 @@ static void poll_ctl(int ctl_fd, ctl_state_t *st) {
                     if (err && vqe_err_free) vqe_err_free(err);
                 }
             }
-        } else if (strstr(buf, "\"asr\"")) {
-            int on = strstr(buf, "true") != NULL;
+        } else if (strncmp(buf, "ASR ", 4) == 0 || strstr(buf, "\"asr\"")) {
+            int on = strncmp(buf, "ASR ", 4) == 0
+                         ? (atoi(buf + 4) != 0)
+                         : (strstr(buf, "true") != NULL || strstr(buf, ":1") != NULL);
             st->asr_mode = on;
             if (vqe_set_asr) {
                 void *err = vqe_set_asr(st->vqe, (uint8_t)on);
                 if (err && vqe_err_free) vqe_err_free(err);
             }
-        } else if (strstr(buf, "\"mute\"")) {
-            st->muted = (strstr(buf, "true") != NULL);
-        } else if (strstr(buf, "\"status\"") && slen > offsetof(struct sockaddr_un, sun_path)) {
+        } else if (strncmp(buf, "MUTE ", 5) == 0 || strstr(buf, "\"mute\"")) {
+            st->muted = strncmp(buf, "MUTE ", 5) == 0
+                            ? (atoi(buf + 5) != 0)
+                            : (strstr(buf, "true") != NULL || strstr(buf, ":1") != NULL);
+        } else if ((strcmp(buf, "STATUS") == 0 || strstr(buf, "\"status\"") != NULL)
+                   && slen > (socklen_t)offsetof(struct sockaddr_un, sun_path)) {
             int32_t doa = 0;
-            int has_doa = (vqe_get_doa && vqe_get_doa(st->vqe, &doa) == NULL);
+            int has_doa = (vqe_get_doa && vqe_get_doa(st->vqe, &doa) == NULL && doa >= 0 && doa <= 360);
             uint32_t zone = 0;
             int has_zone = (vqe_get_zone && vqe_get_zone(st->vqe, &zone) == NULL);
             uint32_t omni = 0;
@@ -734,16 +800,38 @@ static void poll_ctl(int ctl_fd, ctl_state_t *st) {
                 void *err = vqe_is_degraded(st->vqe, &deg);
                 if (err && vqe_err_free) vqe_err_free(err);
             }
-            char resp[512];
+            const float *health = NULL;
+            size_t health_n = 0;
+            if (vqe_get_health) {
+                void *err = vqe_get_health(st->vqe, &health, &health_n);
+                if (err) {
+                    if (vqe_err_free) vqe_err_free(err);
+                    health = NULL;
+                    health_n = 0;
+                }
+            }
+            char health_s[128] = "[]";
+            if (health && health_n > 0 && health_n <= 16) {
+                size_t pos = (size_t)snprintf(health_s, sizeof(health_s), "[");
+                for (size_t hi = 0; hi < health_n && pos + 16 < sizeof(health_s); hi++) {
+                    pos += (size_t)snprintf(health_s + pos, sizeof(health_s) - pos, "%s%.3f", hi ? "," : "", health[hi]);
+                }
+                snprintf(health_s + pos, sizeof(health_s) - pos, "]");
+            }
+            char resp[768];
             int rn = snprintf(resp, sizeof(resp),
                               "{\"preset\":\"%s\",\"doa_deg\":%d,\"has_doa\":%s,\"active_zone\":%u,"
-                              "\"omni_mic\":%u,\"degraded\":%s,\"frames\":%llu,\"xruns\":%llu,\"muted\":%s}",
+                              "\"omni_mic\":%u,\"mic_health\":%s,\"degraded\":%s,\"volume\":%d,\"asr_mode\":%s,"
+                              "\"frames\":%llu,\"xruns\":%llu,\"muted\":%s}",
                               st->preset,
                               has_doa ? (int)doa : 0,
                               has_doa ? "true" : "false",
                               has_zone ? (unsigned)zone : 0u,
                               has_omni ? (unsigned)omni : 0u,
+                              health_s,
                               deg ? "true" : "false",
+                              st->volume,
+                              st->asr_mode ? "true" : "false",
                               (unsigned long long)st->frames,
                               (unsigned long long)st->xruns,
                               st->muted ? "true" : "false");
@@ -765,7 +853,7 @@ static int send_pcm_f32(int fd, const struct sockaddr_un *dst, socklen_t dlen,
                         const float *samples, size_t n, int muted,
                         int16_t *carry, size_t *carry_len) {
     if (fd < 0 || n == 0) return 0;
-    const float gain = 1.8f; /* +5 dB: делает тихую речь разборчивее, не задевая порог шума */
+    const float gain = 1.0f; /* точное масштабирование 32768 как в maind — без клиппинга речи */
     int sent = 0;
     for (size_t i = 0; i < n; i++) {
         carry[(*carry_len)++] = muted ? 0 : f32_to_s16(samples[i] * gain);
@@ -853,6 +941,10 @@ int main(int argc, char **argv) {
     int seen_done = 0;
 
     ctl_state_t st = { .vqe = vqe, .preset = chosen, .volume = 5 };
+    if (vqe_set_vol) {
+        void *err = vqe_set_vol(vqe, st.volume);
+        if (err && vqe_err_free) vqe_err_free(err);
+    }
     fprintf(stderr, "jarvis-vqe-android: started (preset=%s hw_ch=%u vqe_mics=%u spks=%u rate=%u chunk=%u)\n",
             chosen, mic_hw_ch, mics, spks, in_rate, chunk);
 
@@ -871,7 +963,8 @@ int main(int argc, char **argv) {
     int mic_warmup = 0;
     int16_t carry[160];
     size_t carry_len = 0;
-    const float inv16 = 1.0f / 32768.0f;
+    decim3_fir_t fir;
+    decim3_fir_init(&fir);
 
     while (!g_stop) {
         poll_ctl(ctl_fd, &st);
@@ -925,28 +1018,18 @@ int main(int argc, char **argv) {
             continue;
         }
         if (mic_warmup > 0) {
+            if (mic_decim == 3u) {
+                decim3_fir_chunk(&fir, raw_mic, mic_hw_ch, chunk, mics, mic_f32);
+            }
             mic_warmup--;
             continue;
         }
         st.frames++;
 
         if (mic_decim == 3u) {
-            const float scale = inv16 / 3.0f;
-            for (uint32_t i = 0; i < chunk; i++) {
-                size_t b0 = (size_t)(i * 3u + 0u) * mic_hw_ch;
-                size_t b1 = (size_t)(i * 3u + 1u) * mic_hw_ch;
-                size_t b2 = (size_t)(i * 3u + 2u) * mic_hw_ch;
-                for (uint32_t c = 0; c < mics; c++) {
-                    mic_f32[(size_t)i * mics + c] =
-                        ((float)raw_mic[b0 + c] + (float)raw_mic[b1 + c] + (float)raw_mic[b2 + c]) * scale;
-                }
-            }
+            decim3_fir_chunk(&fir, raw_mic, mic_hw_ch, chunk, mics, mic_f32);
         } else {
-            for (uint32_t i = 0; i < chunk; i++) {
-                for (uint32_t c = 0; c < mics; c++) {
-                    mic_f32[(size_t)i * mics + c] = (float)raw_mic[(size_t)i * mic_hw_ch + c] * inv16;
-                }
-            }
+            mic_map_1x_chunk(raw_mic, mic_hw_ch, chunk, mics, mic_f32);
         }
 
         /* spk_f32 держим нулевым: Loopback datain на прошивке выставлен в PDMIN и отравляет AEC речью */

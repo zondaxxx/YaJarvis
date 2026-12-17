@@ -665,19 +665,23 @@ impl Tools {
                 String::new()
             }
         });
+        let station_line = if crate::web::station::is_available() {
+            "\nСтанция Макс подключена к ТВ (Apple TV/Hume, LAMPA, YouTube TV, Spotify) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Для фильмов («найди на лампа фильм …»), Spotify («включи мою волну в спотифай», «включи <трек> в спотифай»), ТВ-приложений, пульта, сценариев комнаты и подсветки/матрицы всегда вызывай station_control."
+        } else {
+            ""
+        };
         if !self.use_ch("yandex") {
             let room = self.room();
             if !room.is_empty() {
                 b += &room_line(&room);
             }
             b += &profile_line;
+            b += station_line;
             return b;
         }
         b+=&yandex;
         b += &profile_line;
-        if crate::web::station::is_available() {
-            b += "\nСтанция Макс подключена к ТВ (Apple TV/Hume, LAMPA, YouTube TV, Spotify) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Для фильмов («найди на лампа фильм …»), Spotify («включи мою волну в спотифай», «включи <трек> в спотифай»), ТВ-приложений, пульта, сценариев комнаты и подсветки/матрицы всегда вызывай station_control.";
-        }
+        b += station_line;
         b
     }
 
