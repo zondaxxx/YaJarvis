@@ -1,0 +1,384 @@
+.hero {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: 20px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.ringWrap {
+  position: relative;
+  width: 148px;
+  height: 148px;
+  display: grid;
+  place-items: center;
+}
+
+.ringSvg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.ringCore {
+  position: absolute;
+  inset: 26px;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  gap: 2px;
+  pointer-events: none;
+}
+
+.ringState {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.ringSub {
+  font-size: 11px;
+  color: var(--fg3);
+  font-family: var(--mono);
+}
+
+.heroInfo {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.heroTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.heroTop h2 {
+  font-size: 18px;
+}
+
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--raise);
+  color: var(--fg2);
+  border: 1px solid var(--line);
+}
+
+.pill.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.pill.warn {
+  background: color-mix(in srgb, var(--warn) 16%, var(--bg0));
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+}
+
+.pill.bad {
+  background: var(--bad-soft);
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 35%, transparent);
+}
+
+.pill.acc {
+  background: var(--acc-soft);
+  color: var(--acc-ink);
+  border-color: color-mix(in srgb, var(--acc) 35%, transparent);
+}
+
+.replyBox {
+  background: var(--bg0);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 14px;
+  display: grid;
+  gap: 4px;
+}
+
+.replyBox small {
+  font-size: 11.5px;
+  color: var(--fg3);
+}
+
+.replyBox p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--fg);
+}
+
+.cmdRow {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+.cmdRow input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chipBtn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--bg0);
+  color: var(--ink2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color .14s, background-color .14s, color .14s;
+}
+
+.chipBtn:hover:not(:disabled) {
+  border-color: var(--acc);
+  color: var(--fg);
+}
+
+.chipBtn[aria-pressed="true"] {
+  background: var(--acc-soft);
+  border-color: var(--acc);
+  color: var(--acc-ink);
+}
+
+.chipBtn:disabled {
+  opacity: .48;
+  cursor: default;
+}
+
+.subCard {
+  background: var(--bg0);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.subHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.subHead h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.sliderHdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--fg2);
+}
+
+.sliderHdr strong {
+  font-family: var(--mono);
+  color: var(--fg);
+  font-size: 12.5px;
+}
+
+.scrollList {
+  display: grid;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.listRowBtn {
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink2);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color .14s, background-color .14s;
+}
+
+.listRowBtn:hover:not(:disabled) {
+  border-color: var(--acc);
+  color: var(--fg);
+}
+
+.listRowBtn[aria-pressed="true"] {
+  border-color: var(--acc);
+  background: var(--acc-soft);
+  color: var(--acc-ink);
+}
+
+.colorRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.colorPicker {
+  width: 40px;
+  height: 34px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--line2);
+  background: var(--bg0);
+  cursor: pointer;
+}
+
+.swDot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+}
+
+.swViolet { background: #8b5cf6; }
+.swCyan { background: #38bdf8; }
+.swEmerald { background: #34d399; }
+.swAmber { background: #fbbf24; }
+.swRose { background: #fb7185; }
+.swWhite { background: #ffffff; }
+
+.nightTimes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.dpadWrap {
+  display: grid;
+  grid-template-columns: repeat(3, 56px);
+  gap: 6px;
+  justify-content: start;
+}
+
+.dpadBtn {
+  height: 40px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  background: var(--card);
+  color: var(--fg);
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color .14s, background-color .14s, transform .12s;
+}
+
+.dpadBtn:hover:not(:disabled) {
+  border-color: var(--acc);
+  background: var(--raise);
+}
+
+.dpadBtn:active:not(:disabled) {
+  transform: scale(.96);
+}
+
+.dpadBtn.okBtn {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: var(--on-acc);
+}
+
+.dpadSpacer {
+  height: 40px;
+}
+
+.remoteCols {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.sensors {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sensorTile {
+  background: var(--bg0);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  display: grid;
+  gap: 6px;
+}
+
+.sensorTile small {
+  font-size: 12px;
+  color: var(--fg2);
+}
+
+.sensorTile strong {
+  font-size: 18px;
+  font-weight: 700;
+  font-family: var(--mono);
+}
+
+.eventRow {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  font-size: 12.5px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+
+.eventRow time {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--fg3);
+  flex: none;
+}
+
+@media (max-width: 720px) {
+  .hero {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+  }
+  .heroInfo {
+    width: 100%;
+  }
+  .sensors {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .nightTimes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -35,6 +35,9 @@ re!(MUSIC_PLAY, r"^(?:включи|поставь|заведи|запусти)(?
 re!(MUSIC_WORDS, r"(музык|песн|трек|плейлист|радио|подкаст|альбом)");
 re!(NOT_MUSIC, r"(таймер|будильник|напомни|напоминани|разбуди|засеки|громкост|громче|потише|тише|пауз|блютуз|bluetooth)");
 re!(YOUTUBE, r"(?:^|\s)(?:ютуб(?:е|а)?|ютьюб(?:е|а)?|youtube|youtu be)(?:\s|$)");
+re!(STATION_SPOTIFY, r"(?:^|\s)(?:spotify|спотиф[а-я]*|спотик[а-я]*)(?:\s|$)");
+re!(STATION_LAMPA, r"(?:(?:^|\s)(?:на|в|во|через|открой|запусти)\s+ламп[аеу]?(?:\s|$)|(?:фильм|кино|сериал|мультик|мультфильм)[а-я]*.*\bламп|\bламп[а-я]*.*(?:фильм|кино|сериал|мультик|мультфильм))");
+re!(STATION_TV_LED, r"(?:youtube tv|ютуб тв|apple tv|эпл тв|\bhume\b|светодиодн[а-я]*\s+(?:матриц|кольц)|led\s+(?:матриц|кольц)|экран яндекса)");
 re!(ALICE_SCHEDULE, r"^(?:(?:разбуди|напомни|засеки)(?:\s|$)|(?:(?:поставь|заведи|запусти|включи|установи|создай)\s+)?(?:будильник|таймер|напоминание)(?:\s|$))");
 re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток)$");
 
@@ -45,6 +48,13 @@ pub const PLAYLIST_QUESTION: &str = "Какой плейлист включит�
 pub fn youtube_request(text: &str) -> bool {
     let bare = strip_lead(&norm_text(text));
     MUSIC_PLAY.is_match(bare.strip_prefix("пожалуйста ").unwrap_or(&bare)) && YOUTUBE.is_match(&bare)
+}
+
+/// Запрос относится к нативному лаунчеру / медиа Станции Макс (LAMPA, Spotify, YouTube TV, Apple TV, матрица)
+/// и не должен перехватываться быстрым путём умного дома («лампа») или штатной Алисы.
+pub fn station_intent(text: &str) -> bool {
+    let n = norm_text(text);
+    STATION_SPOTIFY.is_match(&n) || STATION_LAMPA.is_match(&n) || STATION_TV_LED.is_match(&n)
 }
 
 pub fn clarification(text: &str) -> Option<&'static str> {
@@ -290,7 +300,7 @@ pub fn alice_skill_for(text: &str, yandex_music: bool) -> Option<String> {
 
 /// Как alice_skill_for, но позволяет отключить передачу таймеров/будильников/напоминаний в Алису при `native_timers`.
 pub fn alice_skill_for_opts(text: &str, yandex_music: bool, allow_schedule: bool) -> Option<String> {
-    if youtube_request(text) || clarification(text).is_some() || crate::music::is_set_current_track_as_alarm(text) {
+    if station_intent(text) || youtube_request(text) || clarification(text).is_some() || crate::music::is_set_current_track_as_alarm(text) {
         return None;
     }
     if !allow_schedule && alice_schedule(text) != AliceSchedule::None {
@@ -322,7 +332,7 @@ pub fn profile_switch_target(text: &str) -> Option<String> {
 
 /// Короткая команда умного дома без обращения к каталогу устройств — её можно отдать Алисе целиком.
 pub fn home_command_local(text: &str) -> Option<String> {
-    if youtube_request(text) || clarification(text).is_some() {
+    if station_intent(text) || youtube_request(text) || clarification(text).is_some() {
         return None;
     }
     let n = norm_text(text);
@@ -575,5 +585,16 @@ mod tests {
         ] {
             assert!(!has_user_stop_intent(non_stop), "must NOT treat as stop intent: {non_stop}");
         }
+    }
+
+    #[test]
+    fn station_intent_skips_smart_home_and_alice_intercepts() {
+        assert!(station_intent("найди на лампа фильм интерстеллар"));
+        assert!(station_intent("включи мою волну в спотифай"));
+        assert!(station_intent("открой apple tv"));
+        assert!(!station_intent("включи лампу в спальне"));
+        assert!(home_command_local("найди на лампа фильм интерстеллар").is_none());
+        assert!(home_command_local("включи лампу в спальне").is_some());
+        assert!(alice_skill_for_opts("включи мою волну в спотифай", true, true).is_none());
     }
 }

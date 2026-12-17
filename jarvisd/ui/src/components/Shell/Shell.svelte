@@ -85,6 +85,7 @@
       <a href="/memory" data-page="memory" class:on={page === "memory"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4M17.599 6.5a3 3 0 0 0 .399-1.375M6.003 5.125A3 3 0 0 0 6.401 6.5M3.477 10.896a4 4 0 0 1 .585-.396M19.938 10.5a4 4 0 0 1 .585.396M6 18a4 4 0 0 1-1.967-.516M19.967 17.484A4 4 0 0 1 18 18"/></svg>Память</a>
       <div class="nav-group">Колонка</div>
       <a href="/speaker" data-page="speaker" class:on={page === "speaker"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M12 6h.01"/><circle cx="12" cy="14" r="4"/></svg>Колонка</a>
+      <a href="/station" data-page="station" class:on={page === "station"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="12" x="3" y="4" rx="2"/><path d="M8 20h8M12 16v4M7 9h.01M11 9h6"/></svg>Станция Макс</a>
       <a href="/connections" data-page="connections" class:on={page === "connections"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>Подключения</a>
       <div id="nav-ext" class="nav-ext">{#if sidebar?.training}<a href="/training" data-page="training" class:on={page === "training"}>{@html icon("mic")}Обучение</a>{/if}</div>
       <div class="nav-group">Состояние</div>

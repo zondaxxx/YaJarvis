@@ -494,6 +494,99 @@
   },
   "type": "function"
  },
+ "station_control": {
+  "description": "Управление возможностями Яндекс Станции Макс и ТВ-лаунчером: поиск и запуск фильмов/сериалов в LAMPA («найди на лампа фильм Интерстеллар»), Spotify DJ / «Моя волна» и треки («включи мою волну в спотифай», «включи <трек> в спотифай»), YouTube TV и локальный YouTube Music, запуск ТВ-приложений (Apple TV, LAMPA, YouTube TV, Spotify, экран Яндекса, заставка), кнопки и ввод текста с пульта ТВ, сценарии комнаты (Кино, Сон, Утро, Фокус, Помодоро, Погода), а также 25×16 LED-матрица, 24-LED кольцо и бегущие оповещения.",
+  "name": "station_control",
+  "parameters": {
+   "properties": {
+    "action": {
+     "description": "Что сделать: lampa_movie (фильм/сериал в LAMPA, нужен query), spotify_dj (Моя волна Spotify), spotify_play (трек в Spotify, нужен query), spotify_control (op: play|pause|play_pause|next|prev|like), youtube_tv (видео в YouTube TV, нужен query), ytmusic_play (трек в локальном YouTube Music, нужен query), ytmusic_control (op: stop|next|prev), open_app (app: apple_tv|lampa|youtube_tv|spotify|yandex|screensaver), remote_key (key: up|down|left|right|ok|back|home|menu|play_pause|vol_up|vol_down|mute), remote_text (text), scene (scene: cinema|sleep|morning|work|pomodoro|weather), matrix (mode: auto|viz|info|text|icon|stock|off + text/icon/brightness/viz_style/ring_viz/ring_theme), ring_color (color: #RRGGBB или off, либо pattern), alert (text + sound: chime|tts|none)",
+     "enum": [
+      "lampa_movie",
+      "spotify_dj",
+      "spotify_play",
+      "spotify_control",
+      "youtube_tv",
+      "ytmusic_play",
+      "ytmusic_control",
+      "open_app",
+      "remote_key",
+      "remote_text",
+      "scene",
+      "matrix",
+      "ring_color",
+      "alert"
+     ],
+     "type": "string"
+    },
+    "query": {
+     "description": "Название фильма, сериала, трека или видео (для lampa_movie, spotify_play, youtube_tv, ytmusic_play)",
+     "type": "string"
+    },
+    "op": {
+     "description": "Операция для spotify_control (play, pause, play_pause, next, prev, like) или ytmusic_control (stop, next, prev)",
+     "type": "string"
+    },
+    "app": {
+     "description": "Приложение для open_app: apple_tv, lampa, youtube_tv, spotify, yandex, screensaver",
+     "type": "string"
+    },
+    "key": {
+     "description": "Кнопка пульта для remote_key: up, down, left, right, ok, back, home, menu, play_pause, vol_up, vol_down, mute",
+     "type": "string"
+    },
+    "text": {
+     "description": "Текст для remote_text, matrix или alert",
+     "type": "string"
+    },
+    "scene": {
+     "description": "Сценарий комнаты: cinema, sleep, morning, work, pomodoro, weather",
+     "type": "string"
+    },
+    "mode": {
+     "description": "Режим LED-матрицы для matrix: auto, viz, info, text, icon, stock, off",
+     "type": "string"
+    },
+    "icon": {
+     "description": "Иконка матрицы: music, heart, smile, bolt, sun, moon",
+     "type": "string"
+    },
+    "brightness": {
+     "description": "Яркость матрицы 16–255",
+     "type": "integer"
+    },
+    "viz_style": {
+     "description": "Стиль эквалайзера: bars, mirror, wave",
+     "type": "string"
+    },
+    "ring_viz": {
+     "description": "Цветомузыка кольца под музыку: true/false",
+     "type": "boolean"
+    },
+    "ring_theme": {
+     "description": "Тема кольца: cyan_pink, fire, neon, rainbow, ocean, mono",
+     "type": "string"
+    },
+    "color": {
+     "description": "Цвет кольца #RRGGBB или \"off\" чтобы погасить",
+     "type": "string"
+    },
+    "pattern": {
+     "description": "Штатная анимация кольца для ring_color",
+     "type": "string"
+    },
+    "sound": {
+     "description": "Звук оповещения alert: chime, tts, none",
+     "type": "string"
+    }
+   },
+   "required": [
+    "action"
+   ],
+   "type": "object"
+  },
+  "type": "function"
+ },
  "switch_profile": {
   "description": "Переключить активный профиль ассистента на другой из списка профилей колонки (например, детский или взрослый режим). Вызывай, когда хозяин просит переключиться на другой профиль, режим общения или характер. После переключения текущий разговор завершится после твоего короткого подтверждения, и следующий пойдёт уже с новым профилем.",
   "name": "switch_profile",

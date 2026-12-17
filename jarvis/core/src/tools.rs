@@ -511,6 +511,9 @@ impl Tools {
 
     /// Локальный быстрый путь умного дома без Яндекса/Алисы: HA -> Smart Life -> Xiaomi (+ безопасный split по «и»).
     pub async fn fast_local_smart_home(&self, text: &str) -> Option<FastHomeReply> {
+        if fastcmd::station_intent(text) {
+            return None;
+        }
         if let Some(r) = self.fast_local_single(text).await {
             return Some(r);
         }
@@ -535,6 +538,9 @@ impl Tools {
 
     /// Последовательный локальный быстрый путь умного дома без LLM: HA -> Smart Life -> Xiaomi -> Яндекс.
     pub async fn fast_smart_home(&self, text: &str) -> Option<FastHomeReply> {
+        if fastcmd::station_intent(text) {
+            return None;
+        }
         if let Some(r) = self.fast_smart_home_single(text).await {
             return Some(r);
         }
@@ -592,7 +598,7 @@ impl Tools {
 
     /// Короткая команда умного дома или фраза сценария — её можно отдать Алисе целиком.
     pub async fn home_command(&self, text: &str) -> Option<String> {
-        if fastcmd::youtube_request(text) || fastcmd::clarification(text).is_some() {
+        if fastcmd::station_intent(text) || fastcmd::youtube_request(text) || fastcmd::clarification(text).is_some() {
             return None;
         }
         if self.direct_home_owns(text).await {
@@ -669,6 +675,9 @@ impl Tools {
         }
         b+=&yandex;
         b += &profile_line;
+        if crate::web::station::is_available() {
+            b += "\nСтанция Макс подключена к ТВ (Apple TV/Hume, LAMPA, YouTube TV, Spotify) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Для фильмов («найди на лампа фильм …»), Spotify («включи мою волну в спотифай», «включи <трек> в спотифай»), ТВ-приложений, пульта, сценариев комнаты и подсветки/матрицы всегда вызывай station_control.";
+        }
         b
     }
 
@@ -780,6 +789,16 @@ impl Tools {
                 alice_tool["description"] = Value::String(format!("{desc} {hint}"));
             }
             defs.push(alice_tool);
+        }
+        if crate::web::station::is_available() {
+            if let Some(alice_def) = defs.iter_mut().find(|d| d["name"] == "alice_command")
+                && let Some(desc) = alice_def.get("description").and_then(Value::as_str)
+            {
+                alice_def["description"] = Value::String(format!(
+                    "{desc} Фильмы/LAMPA, Spotify, YouTube TV, приложения ТВ, пульт, LED-матрицу и кольцо НЕ передавай в alice_command — для них используй station_control."
+                ));
+            }
+            defs.push(def("station_control"));
         }
         if self.memory.as_ref().is_some_and(|m| m.enabled()) {
             defs.push(def("recall_conversation"));
@@ -1143,6 +1162,19 @@ impl Tools {
                         format!("Передал Алисе: «{cmd}». Она выполняет — скажи коротко, что сделано.")
                     }
                 }
+            };
+        }
+        if name == "station_control" {
+            let payload = match build_station_payload(&a) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            return match crate::web::station::call_action(payload).await {
+                Ok(msg) => {
+                    log::info!("инструмент station_control → {msg}");
+                    format!("{msg}. Коротко подтверди пользователю.")
+                }
+                Err(e) => format!("Не удалось выполнить на Станции: {e}"),
             };
         }
         if name != "smart_home" {
@@ -1806,6 +1838,183 @@ mod tests {
         let mut labeled = json!({"action": "set_timer", "hours": 1, "label": "разбуди меня"});
         assert!(normalize_schedule_args(&mut labeled, None));
         assert_eq!(labeled["action"], "set_alarm");
+    }
+
+    #[test]
+    fn builds_station_control_payloads() {
+        assert_eq!(
+            build_station_payload(&json!({"action": "lampa_movie", "query": "Интерстеллар"})).unwrap(),
+            json!({"action": "tv", "op": "movie_search", "text": "Интерстеллар"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "spotify_dj"})).unwrap(),
+            json!({"action": "spotify", "op": "dj"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "spotify_play", "query": "Daft Punk"})).unwrap(),
+            json!({"action": "spotify", "op": "play_track", "text": "Daft Punk"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "open_app", "app": "apple_tv"})).unwrap(),
+            json!({"action": "tv", "op": "launch_home"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "matrix", "mode": "viz", "brightness": 180})).unwrap(),
+            json!({"action": "matrix", "op": "set", "mode": "viz", "brightness": 180})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "matrix", "mode": "off"})).unwrap(),
+            json!({"action": "matrix", "op": "stop"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "ring_color", "color": "#f47a2e"})).unwrap(),
+            json!({"action": "led", "op": "color", "r": 244, "g": 122, "b": 46})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "ring_color", "color": "off"})).unwrap(),
+            json!({"action": "led", "op": "off"})
+        );
+    }
+}
+
+pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
+    let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let act = field("action");
+    match act.as_str() {
+        "lampa_movie" => {
+            let q = field("query");
+            if q.is_empty() {
+                return Err("Укажи название фильма или сериала.".into());
+            }
+            Ok(json!({"action": "tv", "op": "movie_search", "text": q}))
+        }
+        "spotify_dj" => Ok(json!({"action": "spotify", "op": "dj"})),
+        "spotify_play" => {
+            let q = field("query");
+            if q.is_empty() {
+                return Err("Укажи трек или исполнителя для Spotify.".into());
+            }
+            Ok(json!({"action": "spotify", "op": "play_track", "text": q}))
+        }
+        "spotify_control" => {
+            let op = field("op");
+            if !matches!(op.as_str(), "play" | "pause" | "play_pause" | "next" | "prev" | "like") {
+                return Err("Укажи op: play, pause, play_pause, next, prev или like.".into());
+            }
+            Ok(json!({"action": "spotify", "op": op}))
+        }
+        "youtube_tv" => {
+            let q = field("query");
+            if q.is_empty() {
+                return Err("Укажи, что найти в YouTube TV.".into());
+            }
+            Ok(json!({"action": "tv", "op": "youtube_tv_play", "text": q}))
+        }
+        "ytmusic_play" => {
+            let q = field("query");
+            if q.is_empty() {
+                return Err("Укажи трек для YouTube Music.".into());
+            }
+            Ok(json!({"action": "ytmusic", "op": "play", "text": q}))
+        }
+        "ytmusic_control" => {
+            let op = field("op");
+            if !matches!(op.as_str(), "stop" | "next" | "prev") {
+                return Err("Укажи op: stop, next или prev.".into());
+            }
+            Ok(json!({"action": "ytmusic", "op": op}))
+        }
+        "open_app" => {
+            let app = field("app");
+            let mapped = match app.as_str() {
+                "apple_tv" => "launch_home",
+                "lampa" => "launch_lampa",
+                "youtube_tv" => "launch_youtube_tv",
+                "spotify" => "launch_spotify",
+                "yandex" => "launch_yandex",
+                "screensaver" => "launch_screensaver",
+                _ => return Err("Неизвестное приложение ТВ.".into()),
+            };
+            Ok(json!({"action": "tv", "op": mapped}))
+        }
+        "remote_key" => {
+            let k = field("key");
+            if k.is_empty() {
+                return Err("Укажи кнопку пульта.".into());
+            }
+            Ok(json!({"action": "remote", "op": "key", "key": k}))
+        }
+        "remote_text" => {
+            let t = field("text");
+            if t.is_empty() {
+                return Err("Укажи текст для ввода на ТВ.".into());
+            }
+            Ok(json!({"action": "remote", "op": "text", "text": t}))
+        }
+        "scene" => {
+            let sc = field("scene");
+            if !matches!(sc.as_str(), "cinema" | "sleep" | "morning" | "work" | "pomodoro" | "weather") {
+                return Err("Неизвестный сценарий комнаты.".into());
+            }
+            Ok(json!({"action": "scene", "op": sc}))
+        }
+        "matrix" => {
+            let mode = field("mode");
+            if mode == "off" {
+                return Ok(json!({"action": "matrix", "op": "stop"}));
+            }
+            let mut m = serde_json::Map::new();
+            m.insert("action".into(), json!("matrix"));
+            m.insert("op".into(), json!("set"));
+            if !mode.is_empty() {
+                m.insert("mode".into(), json!(mode));
+            }
+            for k in ["text", "icon", "viz_style", "ring_theme"] {
+                let v = field(k);
+                if !v.is_empty() {
+                    m.insert(k.into(), json!(v));
+                }
+            }
+            if let Some(br) = a.get("brightness").and_then(Value::as_i64) {
+                m.insert("brightness".into(), json!(br.clamp(16, 255)));
+            }
+            if let Some(rv) = a.get("ring_viz").and_then(Value::as_bool) {
+                m.insert("ring_viz".into(), json!(rv));
+            }
+            Ok(Value::Object(m))
+        }
+        "ring_color" => {
+            let pat = field("pattern");
+            if !pat.is_empty() {
+                return Ok(json!({"action": "led", "op": "pattern", "pattern": pat}));
+            }
+            let c = field("color");
+            if c.eq_ignore_ascii_case("off") {
+                return Ok(json!({"action": "led", "op": "off"}));
+            }
+            let hex = c.trim_start_matches('#');
+            if hex.len() != 6 {
+                return Err("Укажи цвет кольца в формате #RRGGBB или \"off\".".into());
+            }
+            let rgb = u32::from_str_radix(hex, 16).map_err(|_| "Некорректный hex-цвет кольца.".to_string())?;
+            Ok(json!({
+                "action": "led",
+                "op": "color",
+                "r": (rgb >> 16) & 255,
+                "g": (rgb >> 8) & 255,
+                "b": rgb & 255,
+            }))
+        }
+        "alert" => {
+            let t = field("text");
+            if t.is_empty() {
+                return Err("Укажи текст оповещения.".into());
+            }
+            let sound = field("sound");
+            let snd = if sound.is_empty() { "chime" } else { sound.as_str() };
+            Ok(json!({"action": "alert", "text": t, "duration": 10, "ring_color": "38bdf8", "sound": snd}))
+        }
+        _ => Err("Неизвестное действие station_control.".into()),
     }
 }
 

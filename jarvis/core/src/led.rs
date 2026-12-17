@@ -168,6 +168,25 @@ struct St {
     muted: bool,
     vol_flash: Option<VolumeFlash>,
     clock_fn: Option<ClockSource>,
+    active_marker: Option<String>,
+}
+
+const JARVIS_LED_MARKER: &str = "/data/local/tmp/jarvis-led.active";
+
+fn led_sort_key(path: &Path) -> (String, u32, String) {
+    let raw = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let trimmed = raw.trim_end_matches(|c: char| c.is_ascii_digit());
+    let num = raw[trimmed.len()..].parse::<u32>().unwrap_or(0);
+    let color = ["red", "green", "blue", "white"]
+        .iter()
+        .find(|c| trimmed.contains(*c))
+        .copied()
+        .unwrap_or("");
+    let prefix = trimmed.replacen(color, "", 1);
+    (prefix, num, color.to_string())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -332,7 +351,9 @@ pub struct Leds {
 
 impl Drop for Leds {
     fn drop(&mut self) {
-        self.inner.st.lock().unwrap().stopped = true;
+        let mut st = self.inner.st.lock().unwrap();
+        st.stopped = true;
+        st.clear_active_marker();
         self.inner.wake.notify_all();
     }
 }
@@ -446,6 +467,35 @@ fn current_trigger(raw: &str) -> &str {
 impl St {
     fn available(&self) -> bool {
         !self.chans.is_empty() || !self.clock.is_empty()
+    }
+
+    fn sync_active_marker(&mut self) {
+        let next = if self.vol_flash.is_some() {
+            Some("volume")
+        } else if self.mode != Mode::Off {
+            Some(self.mode.name())
+        } else {
+            None
+        };
+        if self.active_marker.as_deref() == next {
+            return;
+        }
+        match next {
+            Some(name) if !name.is_empty() => {
+                let _ = std::fs::write(JARVIS_LED_MARKER, name);
+                self.active_marker = Some(name.to_string());
+            }
+            _ => {
+                let _ = std::fs::remove_file(JARVIS_LED_MARKER);
+                self.active_marker = None;
+            }
+        }
+    }
+
+    fn clear_active_marker(&mut self) {
+        if self.active_marker.take().is_some() {
+            let _ = std::fs::remove_file(JARVIS_LED_MARKER);
+        }
     }
 
     fn take_triggers(&mut self) {
@@ -581,6 +631,7 @@ impl St {
     }
 
     fn frame(&mut self) {
+        self.sync_active_marker();
         if self.vol_flash.is_some() || self.muted { self.begin_idle_overlay(); }
         if let Some(flash) = self.vol_flash {
             if let Some((level, opacity)) = flash.sample(Instant::now()) {
@@ -742,7 +793,7 @@ impl Leds {
         let mut clock = vec![];
         let mut groups: BTreeMap<String, usize> = BTreeMap::new();
         let mut entries: Vec<PathBuf> = std::fs::read_dir("/sys/class/leds").map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-        entries.sort();
+        entries.sort_by_key(|p| led_sort_key(p));
         for e in entries {
             let name = e.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             let Some(color) = ["red", "green", "blue", "white"].iter().rev().find(|c| name.contains(*c)) else { continue };
@@ -813,6 +864,7 @@ impl Leds {
                 muted: false,
                 vol_flash: None,
                 clock_fn: None,
+                active_marker: None,
             }),
             wake: Condvar::new(),
             source,
@@ -1075,6 +1127,7 @@ impl Inner {
                 c.last = -1;
             }
             st.restore_triggers();
+            st.sync_active_marker();
         } else {
             st.frame();
         }
@@ -1270,6 +1323,7 @@ mod tests {
                 muted: false,
                 vol_flash: None,
                 clock_fn: None,
+                active_marker: None,
             }),
             wake: Condvar::new(),
             source: Box::new(crate::settings::default_led),
@@ -1345,6 +1399,7 @@ mod tests {
                     muted: false,
                     vol_flash: None,
                     clock_fn: None,
+                    active_marker: None,
                 }),
                 wake: Condvar::new(),
                 source: Box::new(crate::settings::default_led),
@@ -1437,6 +1492,7 @@ mod tests {
             muted: false,
             vol_flash: None,
             clock_fn: None,
+            active_marker: None,
         };
 
         // Native mode preserves firmware colors (group 0 -> red, group 1 -> blue).
@@ -1468,5 +1524,29 @@ mod tests {
         assert!(read_int(&led0_dir.join("brightness")) > 0);
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn natural_sort_orders_ring2_before_ring10() {
+        let mut paths = vec![
+            PathBuf::from("/sys/class/leds/station2:red:ring10"),
+            PathBuf::from("/sys/class/leds/station2:red:ring2"),
+            PathBuf::from("/sys/class/leds/station2:blue:ring2"),
+            PathBuf::from("/sys/class/leds/station2:red:ring1"),
+        ];
+        paths.sort_by_key(|p| led_sort_key(p));
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "station2:red:ring1",
+                "station2:blue:ring2",
+                "station2:red:ring2",
+                "station2:red:ring10",
+            ]
+        );
     }
 }

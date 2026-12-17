@@ -26,6 +26,7 @@ mod plugins;
 mod remote_access;
 mod standalone;
 pub mod state;
+pub(crate) mod station;
 mod talk;
 mod ui;
 mod update;
@@ -290,6 +291,8 @@ pub fn router(app: App) -> Router {
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route("/api/standalone/reboot", post(standalone::reboot))
+        .route("/api/station/status", get(station::status))
+        .route("/api/station/action", post(station::action))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
     let ha_bridge = Router::new()
         .route("/api/ha/status", get(ha_bridge::status))
