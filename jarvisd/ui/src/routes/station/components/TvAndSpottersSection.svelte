@@ -27,6 +27,7 @@
   let ytReady = $derived(Boolean(tv.youtube_tv_installed || tv.youtube_installed));
   let pomoSec = $derived(Number(scenes.pomodoro_remaining_sec) || 0);
   let is2022 = $derived(alSp.mode === "2022_svdf");
+  let aliceRunning = $derived(svc.maind?.running === true);
 
   let alTh = $derived(alThDraft ?? (typeof alSp.threshold === "number" && alSp.threshold > 0 ? alSp.threshold : 0.44));
   let lonVal = $derived(lonDraft ?? (typeof cmdSp.light_on === "number" && cmdSp.light_on > 0 ? cmdSp.light_on : 0.42));
@@ -224,114 +225,120 @@
       </div>
     </div>
 
-    <div class="grid g2">
-      <div class={styles.subCard}>
-        <div class={styles.subHead}>
-          <h3>Споттер «Алиса»</h3>
-          <span class={`${styles.pill} ${is2022 ? styles.ok : styles.warn}`}>{is2022 ? "2022 SVDF" : "2019 Стоковый"}</span>
-        </div>
-        <p class="note">{alSp.version || "—"} · Порог: {Number(alSp.threshold || 0).toFixed(2)} (sub {Number(alSp.subthreshold || 0).toFixed(2)})</p>
-        <div class={styles.sliderHdr}>
-          <span>Чувствительность (ниже = чутче)</span>
-          <strong>{alTh.toFixed(2)}</strong>
-        </div>
-        <input
-          type="range"
-          min="0.30"
-          max="0.75"
-          step="0.01"
-          value={alTh}
-          disabled={busy || !is2022}
-          aria-label="Порог срабатывания споттера Алиса"
-          onpointerdown={() => setBusyInput(true)}
-          oninput={(e) => { alThDraft = e.currentTarget.valueAsNumber; }}
-          onchange={() => setBusyInput(false)}
-          onpointercancel={() => setBusyInput(false)}
-        />
-        <div class="row">
-          {#if is2022}
-            <button
-              type="button"
-              class="btn sm"
-              disabled={busy}
-              onclick={() => {
-                const v = Number(alTh.toFixed(2));
-                alThDraft = null;
-                setBusyInput(false);
-                void runAction({ action: "spotter_alisa", op: "set_threshold", threshold: v }, `Обновить порог Алисы на ${v.toFixed(2)}? yiod перезапустится на ~4 с.`);
-              }}
-            >Применить порог</button>
-            <button
-              type="button"
-              class="btn sm"
-              disabled={busy}
-              onclick={() => void runAction({ action: "spotter_alisa", op: "use_stock" }, "Вернуть стоковый споттер 2019? yiod перезапустится.")}
-            >Откат на 2019</button>
-          {:else}
-            <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "spotter_alisa", op: "use_2022" })}>Включить 2022 SVDF</button>
-          {/if}
-        </div>
-      </div>
+    {#if aliceRunning || cmdSp.running}
+      <div class="grid g2">
+        {#if aliceRunning}
+          <div class={styles.subCard}>
+            <div class={styles.subHead}>
+              <h3>Споттер «Алиса»</h3>
+              <span class={`${styles.pill} ${is2022 ? styles.ok : styles.warn}`}>{is2022 ? "2022 SVDF" : "2019 Стоковый"}</span>
+            </div>
+            <p class="note">{alSp.version || "—"} · Порог: {Number(alSp.threshold || 0).toFixed(2)} (sub {Number(alSp.subthreshold || 0).toFixed(2)})</p>
+            <div class={styles.sliderHdr}>
+              <span>Чувствительность (ниже = чутче)</span>
+              <strong>{alTh.toFixed(2)}</strong>
+            </div>
+            <input
+              type="range"
+              min="0.30"
+              max="0.75"
+              step="0.01"
+              value={alTh}
+              disabled={busy || !is2022}
+              aria-label="Порог срабатывания споттера Алиса"
+              onpointerdown={() => setBusyInput(true)}
+              oninput={(e) => { alThDraft = e.currentTarget.valueAsNumber; }}
+              onchange={() => setBusyInput(false)}
+              onpointercancel={() => setBusyInput(false)}
+            />
+            <div class="row">
+              {#if is2022}
+                <button
+                  type="button"
+                  class="btn sm"
+                  disabled={busy}
+                  onclick={() => {
+                    const v = Number(alTh.toFixed(2));
+                    alThDraft = null;
+                    setBusyInput(false);
+                    void runAction({ action: "spotter_alisa", op: "set_threshold", threshold: v }, `Обновить порог Алисы на ${v.toFixed(2)}? yiod перезапустится на ~4 с.`);
+                  }}
+                >Применить порог</button>
+                <button
+                  type="button"
+                  class="btn sm"
+                  disabled={busy}
+                  onclick={() => void runAction({ action: "spotter_alisa", op: "use_stock" }, "Вернуть стоковый споттер 2019? yiod перезапустится.")}
+                >Откат на 2019</button>
+              {:else}
+                <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "spotter_alisa", op: "use_2022" })}>Включить 2022 SVDF</button>
+              {/if}
+            </div>
+          </div>
+        {/if}
 
-      <div class={styles.subCard}>
-        <div class={styles.subHead}>
-          <h3>Командный споттер 2024</h3>
-          <span class={`${styles.pill} ${cmdSp.running ? (cmdSp.enabled !== false ? styles.ok : styles.warn) : styles.bad}`}>
-            {cmdSp.running ? (cmdSp.enabled !== false ? "Слушает :9876" : "Пауза") : "Остановлен"}
-          </span>
-        </div>
-        <div class={styles.sliderHdr}><span>«Включи свет»</span><strong>{lonVal.toFixed(2)}</strong></div>
-        <input
-          type="range" min="0.25" max="0.75" step="0.01" value={lonVal} disabled={busy}
-          onpointerdown={() => setBusyInput(true)}
-          oninput={(e) => { lonDraft = e.currentTarget.valueAsNumber; }}
-          onchange={() => setBusyInput(false)}
-          onpointercancel={() => setBusyInput(false)}
-        />
-        <div class={styles.sliderHdr}><span>«Выключи свет»</span><strong>{loffVal.toFixed(2)}</strong></div>
-        <input
-          type="range" min="0.25" max="0.75" step="0.01" value={loffVal} disabled={busy}
-          onpointerdown={() => setBusyInput(true)}
-          oninput={(e) => { loffDraft = e.currentTarget.valueAsNumber; }}
-          onchange={() => setBusyInput(false)}
-          onpointercancel={() => setBusyInput(false)}
-        />
-        <div class={styles.sliderHdr}><span>Плеер (смещение)</span><strong>{pdelVal >= 0 ? `+${pdelVal.toFixed(2)}` : pdelVal.toFixed(2)}</strong></div>
-        <input
-          type="range" min="-0.20" max="0.15" step="0.01" value={pdelVal} disabled={busy}
-          onpointerdown={() => setBusyInput(true)}
-          oninput={(e) => { pdelDraft = e.currentTarget.valueAsNumber; }}
-          onchange={() => setBusyInput(false)}
-          onpointercancel={() => setBusyInput(false)}
-        />
-        <div class="row">
-          <button
-            type="button"
-            class="btn sm"
-            disabled={busy}
-            onclick={() => {
-              const payload = {
-                action: "spotter_cmd",
-                op: "set_thresholds",
-                enabled: true,
-                light_on: Number(lonVal.toFixed(2)),
-                light_off: Number(loffVal.toFixed(2)),
-                playback_delta: Number(pdelVal.toFixed(2)),
-              };
-              lonDraft = null; loffDraft = null; pdelDraft = null;
-              setBusyInput(false);
-              void runAction(payload);
-            }}
-          >Сохранить пороги</button>
-          <button
-            type="button"
-            class="btn sm"
-            disabled={busy}
-            onclick={() => void runAction({ action: "spotter_cmd", op: cmdSp.running ? "stop" : "start" })}
-          >{cmdSp.running ? "Остановить" : "Запустить"}</button>
-        </div>
+        {#if aliceRunning || cmdSp.running}
+          <div class={styles.subCard}>
+            <div class={styles.subHead}>
+              <h3>Командный споттер 2024</h3>
+              <span class={`${styles.pill} ${cmdSp.running ? (cmdSp.enabled !== false ? styles.ok : styles.warn) : styles.bad}`}>
+                {cmdSp.running ? (cmdSp.enabled !== false ? "Слушает :9876" : "Пауза") : "Остановлен"}
+              </span>
+            </div>
+            <div class={styles.sliderHdr}><span>«Включи свет»</span><strong>{lonVal.toFixed(2)}</strong></div>
+            <input
+              type="range" min="0.25" max="0.75" step="0.01" value={lonVal} disabled={busy}
+              onpointerdown={() => setBusyInput(true)}
+              oninput={(e) => { lonDraft = e.currentTarget.valueAsNumber; }}
+              onchange={() => setBusyInput(false)}
+              onpointercancel={() => setBusyInput(false)}
+            />
+            <div class={styles.sliderHdr}><span>«Выключи свет»</span><strong>{loffVal.toFixed(2)}</strong></div>
+            <input
+              type="range" min="0.25" max="0.75" step="0.01" value={loffVal} disabled={busy}
+              onpointerdown={() => setBusyInput(true)}
+              oninput={(e) => { loffDraft = e.currentTarget.valueAsNumber; }}
+              onchange={() => setBusyInput(false)}
+              onpointercancel={() => setBusyInput(false)}
+            />
+            <div class={styles.sliderHdr}><span>Плеер (смещение)</span><strong>{pdelVal >= 0 ? `+${pdelVal.toFixed(2)}` : pdelVal.toFixed(2)}</strong></div>
+            <input
+              type="range" min="-0.20" max="0.15" step="0.01" value={pdelVal} disabled={busy}
+              onpointerdown={() => setBusyInput(true)}
+              oninput={(e) => { pdelDraft = e.currentTarget.valueAsNumber; }}
+              onchange={() => setBusyInput(false)}
+              onpointercancel={() => setBusyInput(false)}
+            />
+            <div class="row">
+              <button
+                type="button"
+                class="btn sm"
+                disabled={busy}
+                onclick={() => {
+                  const payload = {
+                    action: "spotter_cmd",
+                    op: "set_thresholds",
+                    enabled: true,
+                    light_on: Number(lonVal.toFixed(2)),
+                    light_off: Number(loffVal.toFixed(2)),
+                    playback_delta: Number(pdelVal.toFixed(2)),
+                  };
+                  lonDraft = null; loffDraft = null; pdelDraft = null;
+                  setBusyInput(false);
+                  void runAction(payload);
+                }}
+              >Сохранить пороги</button>
+              <button
+                type="button"
+                class="btn sm"
+                disabled={busy}
+                onclick={() => void runAction({ action: "spotter_cmd", op: cmdSp.running ? "stop" : "start" })}
+              >{cmdSp.running ? "Остановить" : "Запустить"}</button>
+            </div>
+          </div>
+        {/if}
       </div>
-    </div>
+    {/if}
 
     {#if Array.isArray(cmdSp.recent_hits) && cmdSp.recent_hits.length}
       <div class={styles.subCard}>
@@ -400,7 +407,9 @@
     <div class={styles.pills}>
       <span class={`${styles.pill} ${svc.ssh?.running ? styles.ok : styles.bad}`}>SSH :2222</span>
       <span class={`${styles.pill} ${svc.adb?.running ? styles.ok : styles.warn}`}>ADB :5555</span>
-      <span class={`${styles.pill} ${svc.maind?.running ? styles.ok : styles.bad}`}>maind {svc.maind?.count ?? 0}</span>
+      <span class={`${styles.pill} ${styles.ok}`}>
+        {aliceRunning ? `maind ${svc.maind?.count ?? 0}` : "Без Алисы"}
+      </span>
       <span class={`${styles.pill} ${sen.mic_in_state === "RUNNING" ? styles.ok : styles.warn}`}>Микр: {sen.mic_in_state || "—"}</span>
       <span class={`${styles.pill} ${sen.audio_out_state === "RUNNING" ? styles.acc : ""}`}>PCM: {sen.audio_out_state || "—"}</span>
       <span class={`${styles.pill} ${hk.running ? styles.ok : ""}`}>{hk.running ? "HomeKit :51826" : "HomeKit выкл"}</span>
@@ -424,12 +433,14 @@
     {/if}
 
     <div class="row">
-      <button
-        type="button"
-        class="btn sm"
-        disabled={busy}
-        onclick={() => void runAction({ action: "restart_yiod" }, "Перезапустить голосовой демон yiod? (~4 секунды, AirPlay и Spotify не прервутся)")}
-      >Перезапустить yiod</button>
+      {#if aliceRunning}
+        <button
+          type="button"
+          class="btn sm"
+          disabled={busy}
+          onclick={() => void runAction({ action: "restart_yiod" }, "Перезапустить голосовой демон yiod? (~4 секунды, AirPlay и Spotify не прервутся)")}
+        >Перезапустить yiod</button>
+      {/if}
       <button
         type="button"
         class="btn sm danger"

@@ -68,8 +68,16 @@
   let al = $derived(data?.alice || {});
   let ring = $derived(data?.ring || {});
   let gw = $derived(data?.gateway || {});
+  let svc = $derived(data?.services || {});
+  let aliceRunning = $derived(svc.maind?.running === true);
   let segs = $derived(ringSegments(ring.leds));
-  let stateLabel = $derived(STATES[online ? al.state : "UNKNOWN"] || al.state || "—");
+  let stateLabel = $derived(
+    !online
+      ? STATES.UNKNOWN
+      : aliceRunning
+        ? STATES[al.state] || al.state || "—"
+        : "YaJarvis"
+  );
 
   function setBusyInput(val) {
     editing = val;
@@ -123,7 +131,7 @@
       if (!document.hidden && !editing && !busy) {
         void loadStatus(false);
       }
-    }, 4000);
+    }, 10000);
     return () => {
       clearInterval(id);
       controller.abort();
@@ -182,12 +190,16 @@
         </div>
         <div class={styles.pills}>
           <span class={`${styles.pill} ${styles.ok}`}>В сети</span>
-          <span class={`${styles.pill} ${al.uniproxy_connected ? styles.ok : styles.warn}`}>
-            {al.uniproxy_connected ? "Uniproxy WS" : "Uniproxy нет"}
-          </span>
-          <span class={`${styles.pill} ${al.push_connected ? styles.ok : ""}`}>
-            {al.push_connected ? "Xiva Push" : "Xiva ждёт"}
-          </span>
+          {#if aliceRunning}
+            <span class={`${styles.pill} ${al.uniproxy_connected ? styles.ok : styles.warn}`}>
+              {al.uniproxy_connected ? "Uniproxy WS" : "Uniproxy нет"}
+            </span>
+            <span class={`${styles.pill} ${al.push_connected ? styles.ok : ""}`}>
+              {al.push_connected ? "Xiva Push" : "Xiva ждёт"}
+            </span>
+          {:else}
+            <span class={`${styles.pill} ${styles.ok}`}>Режим без Алисы (YaJarvis)</span>
+          {/if}
           <span class={`${styles.pill} ${dev.selinux === "Permissive" ? styles.ok : styles.warn}`}>
             SELinux: {dev.selinux || "—"}
           </span>
@@ -201,7 +213,10 @@
       </div>
 
       <div class={styles.replyBox}>
-        {#if al.last_reply}
+        {#if !aliceRunning}
+          <small>Автономный режим</small>
+          <p>Алиса отключена — микрофоны и голос работают через YaJarvis.</p>
+        {:else if al.last_reply}
           <small>Последний ответ Алисы{al.last_reply_time ? ` · ${al.last_reply_time.slice(11, 19)}` : ""}</small>
           <p>«{al.last_reply}»</p>
         {:else}
@@ -210,30 +225,32 @@
         {/if}
       </div>
 
-      <form class={styles.cmdRow} onsubmit={submitCmd}>
-        <input
-          type="text"
-          maxlength="240"
-          placeholder="Отправить команду напрямую в aliced (VinsCall)…"
-          aria-label="Команда Алисе"
-          bind:value={cmdText}
-          disabled={busy}
-          onfocus={() => setBusyInput(true)}
-          onblur={() => setBusyInput(false)}
-        />
-        <button type="submit" class="btn sm primary" disabled={busy || !cmdText.trim()}>Отправить</button>
-      </form>
-
-      <div class={styles.chips}>
-        {#each ["Включи свет", "Выключи свет", "Стоп", "Пауза", "Тише", "Громче", "Который час", "Какая погода"] as preset}
-          <button
-            type="button"
-            class={styles.chipBtn}
+      {#if aliceRunning}
+        <form class={styles.cmdRow} onsubmit={submitCmd}>
+          <input
+            type="text"
+            maxlength="240"
+            placeholder="Отправить команду напрямую в aliced (VinsCall)…"
+            aria-label="Команда Алисе"
+            bind:value={cmdText}
             disabled={busy}
-            onclick={() => void runAction({ action: "send_text", text: preset })}
-          >{preset}</button>
-        {/each}
-      </div>
+            onfocus={() => setBusyInput(true)}
+            onblur={() => setBusyInput(false)}
+          />
+          <button type="submit" class="btn sm primary" disabled={busy || !cmdText.trim()}>Отправить</button>
+        </form>
+
+        <div class={styles.chips}>
+          {#each ["Включи свет", "Выключи свет", "Стоп", "Пауза", "Тише", "Громче", "Который час", "Какая погода"] as preset}
+            <button
+              type="button"
+              class={styles.chipBtn}
+              disabled={busy}
+              onclick={() => void runAction({ action: "send_text", text: preset })}
+            >{preset}</button>
+          {/each}
+        </div>
+      {/if}
     </div>
   </section>
 

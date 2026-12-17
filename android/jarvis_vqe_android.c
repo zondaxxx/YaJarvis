@@ -1,0 +1,804 @@
+/*
+ * jarvis-vqe-android — нативный Android 9 захват 8-кан. PDM микрофонов + 2-кан. loopback
+ * через libtinyalsa.so и Yandex VQE (libyandex_vqe.so) для работы YaJarvis без Алисы.
+ *
+ * Отдаёт очищенный канал vqe_0 (16 кГц mono s16le) пакетами по 320 байт (10 мс) в Unix DGRAM
+ * сокет (--mic-sock), принимает команды управления (JSON) на --ctl-sock, и при проигрывании
+ * системного звука без AirPlay/Spotify обновляет спектр в /data/local/tmp/audio-viz.shm.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define DEFAULT_MIC_SOCK "/data/local/tmp/jarvisd/mic.sock"
+#define DEFAULT_CTL_SOCK "/data/local/tmp/jarvisd/vqe.ctl"
+#define DEFAULT_MODELS "/data/quasar_1149/vqe_models"
+#define AUDIO_VIZ_SHM_PATH "/data/local/tmp/audio-viz.shm"
+#define AUDIO_VIZ_MAGIC 0x5956495Au
+#define AUDIO_VIZ_NUM_BANDS 25
+#define AUDIO_SRC_NONE 0u
+#define AUDIO_SRC_SPEAKER 3u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t seq;
+    uint32_t active_source;
+    uint64_t updated_ms;
+    uint32_t sample_rate;
+    uint8_t bands[AUDIO_VIZ_NUM_BANDS];
+    uint8_t peak_rms;
+    uint8_t pad[2];
+} AudioVizShm;
+
+/* AOSP Android 9 tinyalsa struct pcm_config */
+struct pcm_config {
+    unsigned int channels;
+    unsigned int rate;
+    unsigned int period_size;
+    unsigned int period_count;
+    unsigned int format; /* 0 = PCM_FORMAT_S16_LE */
+    unsigned int start_threshold;
+    unsigned int stop_threshold;
+    unsigned int silence_threshold;
+    unsigned int silence_size;
+    unsigned int avail_min;
+};
+
+#define PCM_IN 0x10000000u
+#define PCM_FORMAT_S16_LE 0u
+
+struct pcm;
+
+/* libyandex_vqe.so symbols */
+static void *(*vqe_cfg_preset)(const char *, void **);
+static void (*vqe_cfg_free)(void *);
+static uint32_t (*vqe_cfg_mics)(void *);
+static int32_t (*vqe_cfg_speakers)(void *);
+static uint32_t (*vqe_cfg_in_rate)(void *);
+static uint32_t (*vqe_cfg_out_rate)(void *);
+static int32_t (*vqe_cfg_in_chunk)(void *);
+static void *(*vqe_create)(void *, void **);
+static void (*vqe_free)(void *);
+static void *(*vqe_process)(void *, const float *, size_t, const float *, size_t);
+static void *(*vqe_get_out)(void *, unsigned int, unsigned int, const float **, size_t *);
+static void *(*vqe_get_doa)(void *, int32_t *);
+static void *(*vqe_get_zone)(void *, uint32_t *);
+static void *(*vqe_get_omni)(void *, uint32_t *);
+static void *(*vqe_get_health)(void *, const float **, size_t *);
+static void *(*vqe_get_shift)(void *, uint8_t[3], int32_t[3]);
+static void *(*vqe_set_asr)(void *, uint8_t);
+static void *(*vqe_set_vol)(void *, int32_t);
+static void *(*vqe_is_degraded)(void *, uint8_t *);
+static const char *(*vqe_err_msg)(void *);
+static void (*vqe_err_free)(void *);
+
+/* libtinyalsa.so symbols */
+static struct pcm *(*t_pcm_open)(unsigned int card, unsigned int device, unsigned int flags, const struct pcm_config *config);
+static int (*t_pcm_is_ready)(const struct pcm *pcm);
+static int (*t_pcm_read)(struct pcm *pcm, void *data, unsigned int count);
+static int (*t_pcm_close)(struct pcm *pcm);
+static const char *(*t_pcm_get_error)(const struct pcm *pcm);
+static unsigned int (*t_pcm_frames_to_bytes)(const struct pcm *pcm, unsigned int frames);
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_sig(int s) {
+    (void)s;
+    g_stop = 1;
+}
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000LL);
+}
+
+#define LOAD_SYM(lib, var, name)                                     \
+    do {                                                             \
+        *(void **)&(var) = dlsym((lib), (name));                     \
+        if (!(var)) {                                                \
+            fprintf(stderr, "vqe-android: no sym %s\n", (name));     \
+            return -1;                                               \
+        }                                                            \
+    } while (0)
+
+static void *dlopen_any(const char *const *paths) {
+    for (int i = 0; paths[i]; i++) {
+        void *h = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+        if (h) return h;
+    }
+    return NULL;
+}
+
+static int load_vqe(void) {
+    const char *cands[] = {
+        "/data/quasar_1149/libs/libyandex_vqe.so",
+        "/system/vendor/quasar/libs/libyandex_vqe.so",
+        "/vendor/quasar/libs/libyandex_vqe.so",
+        "libyandex_vqe.so",
+        NULL
+    };
+    void *lib = dlopen_any(cands);
+    if (!lib) {
+        fprintf(stderr, "vqe-android: dlopen libyandex_vqe failed: %s\n", dlerror());
+        return -1;
+    }
+    LOAD_SYM(lib, vqe_cfg_preset, "YandexVqeC_Config_CreateFromPreset");
+    LOAD_SYM(lib, vqe_cfg_free, "YandexVqeC_Config_Free");
+    LOAD_SYM(lib, vqe_cfg_mics, "YandexVqeC_Config_GetMicsCount");
+    LOAD_SYM(lib, vqe_cfg_speakers, "YandexVqeC_Config_GetSpeakersCount");
+    LOAD_SYM(lib, vqe_cfg_in_rate, "YandexVqeC_Config_GetInputSamplingRate");
+    LOAD_SYM(lib, vqe_cfg_out_rate, "YandexVqeC_Config_GetOutputSamplingRate");
+    LOAD_SYM(lib, vqe_cfg_in_chunk, "YandexVqeC_Config_GetInputChunkSize");
+    LOAD_SYM(lib, vqe_create, "YandexVqeC_Create");
+    LOAD_SYM(lib, vqe_free, "YandexVqeC_Free");
+    LOAD_SYM(lib, vqe_process, "YandexVqeC_Process");
+    LOAD_SYM(lib, vqe_get_out, "YandexVqeC_GetOutputChannelData");
+    LOAD_SYM(lib, vqe_err_msg, "YandexVqeC_Error_GetMessage");
+    LOAD_SYM(lib, vqe_err_free, "YandexVqeC_Error_Free");
+
+    *(void **)&vqe_get_doa = dlsym(lib, "YandexVqeC_GetDoa");
+    *(void **)&vqe_get_zone = dlsym(lib, "YandexVqeC_GetCurrentActiveZone");
+    *(void **)&vqe_get_omni = dlsym(lib, "YandexVqeC_GetOmniMicIndex");
+    *(void **)&vqe_get_health = dlsym(lib, "YandexVqeC_GetMicHealthConfidences");
+    *(void **)&vqe_get_shift = dlsym(lib, "YandexVqeC_GetMicSpeakShift");
+    *(void **)&vqe_set_asr = dlsym(lib, "YandexVqeC_SetASRMode");
+    *(void **)&vqe_set_vol = dlsym(lib, "YandexVqeC_SetSpeakerVolume");
+    *(void **)&vqe_is_degraded = dlsym(lib, "YandexVqeC_IsDegradationModeEnabled");
+    return 0;
+}
+
+static int load_tinyalsa(void) {
+    const char *cands[] = {
+        "/system/lib64/libtinyalsa.so",
+        "/vendor/lib64/libtinyalsa.so",
+        "libtinyalsa.so",
+        NULL
+    };
+    void *lib = dlopen_any(cands);
+    if (!lib) {
+        fprintf(stderr, "vqe-android: dlopen libtinyalsa failed: %s\n", dlerror());
+        return -1;
+    }
+    LOAD_SYM(lib, t_pcm_open, "pcm_open");
+    LOAD_SYM(lib, t_pcm_is_ready, "pcm_is_ready");
+    LOAD_SYM(lib, t_pcm_read, "pcm_read");
+    LOAD_SYM(lib, t_pcm_close, "pcm_close");
+    LOAD_SYM(lib, t_pcm_get_error, "pcm_get_error");
+    LOAD_SYM(lib, t_pcm_frames_to_bytes, "pcm_frames_to_bytes");
+    return 0;
+}
+
+static void log_vqe_err(const char *what, void *err) {
+    if (!err) return;
+    const char *m = vqe_err_msg ? vqe_err_msg(err) : "?";
+    fprintf(stderr, "vqe-android: %s: %s\n", what, m ? m : "?");
+    if (vqe_err_free) vqe_err_free(err);
+}
+
+static void *init_vqe(const char *explicit_preset, const char *models_dir,
+                      char *chosen, size_t chosen_sz,
+                      uint32_t *out_mics, uint32_t *out_spks,
+                      uint32_t *out_in_rate, uint32_t *out_out_rate,
+                      uint32_t *out_chunk) {
+    (void)models_dir;
+    const char *presets[5] = {
+        explicit_preset,
+        "yandexstation_2_rev1",
+        "yandexstation_2",
+        "yandexmidi",
+        NULL
+    };
+
+    for (int i = 0; i < 4; i++) {
+        const char *p = presets[i];
+        if (!p || !*p) continue;
+        void *cfg = NULL;
+        void *err = vqe_cfg_preset(p, &cfg);
+        if (err || !cfg) {
+            log_vqe_err("CreateFromPreset", err);
+            continue;
+        }
+        uint32_t mics = vqe_cfg_mics(cfg);
+        int32_t spks = vqe_cfg_speakers(cfg);
+        uint32_t in_rate = vqe_cfg_in_rate(cfg);
+        uint32_t out_rate = vqe_cfg_out_rate(cfg);
+        int32_t chunk = vqe_cfg_in_chunk(cfg);
+        if (mics == 0 || mics > 16 || spks < 0 || spks > 8 || chunk <= 0 || chunk > 16384) {
+            vqe_cfg_free(cfg);
+            continue;
+        }
+        void *vqe = NULL;
+        err = vqe_create(cfg, &vqe);
+        vqe_cfg_free(cfg);
+        if (err || !vqe) {
+            log_vqe_err("VqeCreate", err);
+            continue;
+        }
+        snprintf(chosen, chosen_sz, "%s", p);
+        *out_mics = mics;
+        *out_spks = (uint32_t)spks;
+        *out_in_rate = in_rate;
+        *out_out_rate = out_rate;
+        *out_chunk = (uint32_t)chunk;
+        return vqe;
+    }
+    return NULL;
+}
+
+static int do_selftest(const char *preset, const char *models_dir) {
+    char chosen[64] = {0};
+    uint32_t mics = 0, spks = 0, in_rate = 0, out_rate = 0, chunk = 0;
+    void *vqe = init_vqe(preset, models_dir, chosen, sizeof(chosen), &mics, &spks, &in_rate, &out_rate, &chunk);
+    if (!vqe) {
+        fprintf(stderr, "{\"ok\":false,\"error\":\"init_vqe failed\"}\n");
+        return 1;
+    }
+    float *mic = calloc((size_t)mics * chunk, sizeof(float));
+    float *spk = spks ? calloc((size_t)spks * chunk, sizeof(float)) : NULL;
+    if (!mic || (spks && !spk)) return 2;
+
+    size_t out_total = 0;
+    float peak_vqe = 0.0f;
+    for (int f = 0; f < 10; f++) {
+        for (uint32_t i = 0; i < chunk; i++) {
+            float val = 0.15f * sinf(2.0f * (float)M_PI * 1000.0f * (float)(f * chunk + i) / (float)in_rate);
+            for (uint32_t c = 0; c < mics; c++) mic[(size_t)i * mics + c] = val;
+        }
+        void *err = vqe_process(vqe, mic, (size_t)mics * chunk, spk ? spk : mic, (size_t)spks * chunk);
+        if (err) {
+            log_vqe_err("Process", err);
+            vqe_free(vqe);
+            free(mic);
+            free(spk);
+            return 3;
+        }
+        const float *out = NULL;
+        size_t n = 0;
+        err = vqe_get_out(vqe, 6, 0, &out, &n);
+        if (!err && out && n > 0) {
+            out_total += n;
+            for (size_t i = 0; i < n; i++) {
+                float a = fabsf(out[i]);
+                if (a > peak_vqe) peak_vqe = a;
+            }
+        } else if (err && vqe_err_free) {
+            vqe_err_free(err);
+        }
+    }
+    printf("{\"ok\":true,\"preset\":\"%s\",\"mics\":%u,\"spks\":%u,\"in_rate\":%u,\"out_rate\":%u,\"chunk\":%u,\"vqe_frames\":%zu,\"peak_vqe\":%.4f}\n",
+           chosen, mics, spks, in_rate, out_rate, chunk, out_total, peak_vqe);
+    vqe_free(vqe);
+    free(mic);
+    free(spk);
+    return (out_total > 0 && peak_vqe > 0.001f) ? 0 : 4;
+}
+
+/* ---------------- Speaker Loopback Thread + Visualizer SHM ---------------- */
+
+typedef struct {
+    pthread_mutex_t mu;
+    int16_t *pcm;
+    uint32_t cap_frames;
+    uint32_t rate;
+    uint64_t updated_ms;
+} SpkState;
+
+static void update_viz_shm(AudioVizShm *shm, const int16_t *stereo, uint32_t frames, uint32_t rate, uint64_t now_ms) {
+    if (!shm || !stereo || frames == 0) return;
+    if (shm->magic == AUDIO_VIZ_MAGIC && shm->active_source != AUDIO_SRC_NONE && shm->active_source != AUDIO_SRC_SPEAKER) {
+        if (now_ms >= shm->updated_ms && (now_ms - shm->updated_ms) < 400) {
+            return;
+        }
+    }
+
+    double energy = 0.0;
+    uint8_t bands[AUDIO_VIZ_NUM_BANDS];
+    memset(bands, 0, sizeof(bands));
+    for (uint32_t i = 0; i < frames; i++) {
+        double m = ((double)stereo[i * 2] + (double)stereo[i * 2 + 1]) * 0.5 / 32768.0;
+        energy += m * m;
+    }
+    double rms = sqrt(energy / (double)frames);
+    int level = (int)(rms * 650.0);
+    if (level > 255) level = 255;
+
+    if (level > 4) {
+        double prev = 0.0;
+        for (int b = 0; b < AUDIO_VIZ_NUM_BANDS; b++) {
+            uint32_t s0 = ((uint32_t)b * frames) / AUDIO_VIZ_NUM_BANDS;
+            uint32_t s1 = ((uint32_t)(b + 1) * frames) / AUDIO_VIZ_NUM_BANDS;
+            double bsum = 0.0;
+            for (uint32_t i = s0; i < s1; i++) {
+                double m = ((double)stereo[i * 2] + (double)stereo[i * 2 + 1]) * 0.5 / 32768.0;
+                double diff = m - prev * 0.5;
+                prev = m;
+                bsum += diff * diff;
+            }
+            double br = s1 > s0 ? sqrt(bsum / (double)(s1 - s0)) : 0.0;
+            int val = (int)(br * 720.0);
+            if (val > 255) val = 255;
+            bands[b] = (uint8_t)val;
+        }
+        uint32_t seq = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&shm->seq, seq + 1u, __ATOMIC_RELEASE);
+        shm->magic = AUDIO_VIZ_MAGIC;
+        shm->version = 1;
+        shm->active_source = AUDIO_SRC_SPEAKER;
+        shm->updated_ms = now_ms;
+        shm->sample_rate = rate;
+        memcpy(shm->bands, bands, AUDIO_VIZ_NUM_BANDS);
+        shm->peak_rms = (uint8_t)level;
+        __atomic_store_n(&shm->seq, seq + 2u, __ATOMIC_RELEASE);
+    } else if (shm->magic == AUDIO_VIZ_MAGIC && shm->active_source == AUDIO_SRC_SPEAKER) {
+        uint32_t seq = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&shm->seq, seq + 1u, __ATOMIC_RELEASE);
+        shm->active_source = AUDIO_SRC_NONE;
+        shm->updated_ms = now_ms;
+        memset(shm->bands, 0, AUDIO_VIZ_NUM_BANDS);
+        shm->peak_rms = 0;
+        __atomic_store_n(&shm->seq, seq + 2u, __ATOMIC_RELEASE);
+    }
+}
+
+static AudioVizShm *open_viz_shm(void) {
+    int fd = open(AUDIO_VIZ_SHM_PATH, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return NULL;
+    if (ftruncate(fd, (off_t)sizeof(AudioVizShm)) != 0) {
+        close(fd);
+        return NULL;
+    }
+    void *p = mmap(NULL, sizeof(AudioVizShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    return (p == MAP_FAILED) ? NULL : (AudioVizShm *)p;
+}
+
+static void *spk_loopback_thread(void *arg) {
+    SpkState *ss = (SpkState *)arg;
+    struct pcm_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.channels = 2;
+    cfg.rate = ss->rate;
+    cfg.period_size = ss->cap_frames;
+    cfg.period_count = 4;
+    cfg.format = PCM_FORMAT_S16_LE;
+
+    uint32_t max_frames = ss->cap_frames * 3u;
+    size_t buf_bytes = (size_t)max_frames * 2u * sizeof(int16_t);
+    int16_t *tmp = malloc(buf_bytes);
+    if (!tmp) return NULL;
+    AudioVizShm *shm = open_viz_shm();
+
+    struct pcm *pcm = NULL;
+    uint32_t hw_rate = ss->rate;
+    uint32_t decim = 1u;
+    int logged_spk = 0;
+    while (!g_stop) {
+        if (!pcm) {
+            if (ss->rate == 16000u) {
+                cfg.rate = 48000u;
+                cfg.period_size = ss->cap_frames * 3u;
+                pcm = t_pcm_open(0, 0, PCM_IN, &cfg);
+                if (pcm && t_pcm_is_ready(pcm)) {
+                    hw_rate = 48000u;
+                    decim = 3u;
+                } else {
+                    if (pcm) {
+                        t_pcm_close(pcm);
+                        pcm = NULL;
+                    }
+                    cfg.rate = ss->rate;
+                    cfg.period_size = ss->cap_frames;
+                    pcm = t_pcm_open(0, 0, PCM_IN, &cfg);
+                    hw_rate = ss->rate;
+                    decim = 1u;
+                }
+            } else {
+                cfg.rate = ss->rate;
+                cfg.period_size = ss->cap_frames;
+                pcm = t_pcm_open(0, 0, PCM_IN, &cfg);
+                hw_rate = ss->rate;
+                decim = 1u;
+            }
+            if (!pcm || !t_pcm_is_ready(pcm)) {
+                if (pcm) {
+                    t_pcm_close(pcm);
+                    pcm = NULL;
+                }
+                usleep(250000);
+                continue;
+            }
+            if (!logged_spk) {
+                fprintf(stderr, "jarvis-vqe-android: spk pcm_open(0,0) hw_rate=%u decim=%u\n", hw_rate, decim);
+                logged_spk = 1;
+            }
+        }
+        uint32_t hw_frames = ss->cap_frames * decim;
+        unsigned int need = t_pcm_frames_to_bytes(pcm, hw_frames);
+        if (need > buf_bytes) need = (unsigned int)buf_bytes;
+        if (t_pcm_read(pcm, tmp, need) != 0) {
+            t_pcm_close(pcm);
+            pcm = NULL;
+            usleep(100000);
+            continue;
+        }
+        uint64_t now = mono_ms();
+        update_viz_shm(shm, tmp, hw_frames, hw_rate, now);
+        pthread_mutex_lock(&ss->mu);
+        if (decim == 3u) {
+            for (uint32_t i = 0; i < ss->cap_frames; i++) {
+                size_t b = (size_t)i * 6u;
+                ss->pcm[(size_t)i * 2u + 0u] = (int16_t)(((int32_t)tmp[b + 0u] + tmp[b + 2u] + tmp[b + 4u]) / 3);
+                ss->pcm[(size_t)i * 2u + 1u] = (int16_t)(((int32_t)tmp[b + 1u] + tmp[b + 3u] + tmp[b + 5u]) / 3);
+            }
+        } else {
+            memcpy(ss->pcm, tmp, (size_t)ss->cap_frames * 2u * sizeof(int16_t));
+        }
+        ss->updated_ms = now;
+        pthread_mutex_unlock(&ss->mu);
+    }
+    if (pcm) t_pcm_close(pcm);
+    if (shm) munmap(shm, sizeof(AudioVizShm));
+    free(tmp);
+    return NULL;
+}
+
+/* ---------------- Sockets & Ctl ---------------- */
+
+typedef struct {
+    void *vqe;
+    const char *preset;
+    int volume;
+    int asr_mode;
+    int muted;
+    uint64_t frames;
+    uint64_t xruns;
+} ctl_state_t;
+
+static int open_dgram_dest(const char *path, struct sockaddr_un *dst, socklen_t *dlen) {
+    if (!path || !*path || strlen(path) >= sizeof(dst->sun_path)) return -1;
+    memset(dst, 0, sizeof(*dst));
+    dst->sun_family = AF_UNIX;
+    strcpy(dst->sun_path, path);
+    *dlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
+    return socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+}
+
+static int open_ctl_socket(const char *path) {
+    if (!path || !*path || strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return -1;
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, path);
+    socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
+    if (bind(fd, (struct sockaddr *)&addr, len) != 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(path, 0660);
+    return fd;
+}
+
+static void poll_ctl(int ctl_fd, ctl_state_t *st) {
+    if (ctl_fd < 0) return;
+    char buf[512];
+    struct sockaddr_un src;
+    socklen_t slen = sizeof(src);
+    for (int i = 0; i < 8; i++) {
+        slen = sizeof(src);
+        ssize_t n = recvfrom(ctl_fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&src, &slen);
+        if (n <= 0) break;
+        buf[n] = '\0';
+        if (strstr(buf, "\"volume\"")) {
+            const char *p = strstr(buf, "\"level\"");
+            if (p) p = strchr(p, ':');
+            if (p) {
+                int lvl = atoi(p + 1);
+                if (lvl < 0) lvl = 0;
+                if (lvl > 10) lvl = 10;
+                st->volume = lvl;
+                if (vqe_set_vol) {
+                    void *err = vqe_set_vol(st->vqe, lvl);
+                    if (err && vqe_err_free) vqe_err_free(err);
+                }
+            }
+        } else if (strstr(buf, "\"asr\"")) {
+            int on = strstr(buf, "true") != NULL;
+            st->asr_mode = on;
+            if (vqe_set_asr) {
+                void *err = vqe_set_asr(st->vqe, (uint8_t)on);
+                if (err && vqe_err_free) vqe_err_free(err);
+            }
+        } else if (strstr(buf, "\"mute\"")) {
+            st->muted = (strstr(buf, "true") != NULL);
+        } else if (strstr(buf, "\"status\"") && slen > offsetof(struct sockaddr_un, sun_path)) {
+            int32_t doa = 0;
+            int has_doa = (vqe_get_doa && vqe_get_doa(st->vqe, &doa) == NULL);
+            uint32_t zone = 0;
+            int has_zone = (vqe_get_zone && vqe_get_zone(st->vqe, &zone) == NULL);
+            uint32_t omni = 0;
+            int has_omni = (vqe_get_omni && vqe_get_omni(st->vqe, &omni) == NULL);
+            uint8_t deg = 0;
+            if (vqe_is_degraded) {
+                void *err = vqe_is_degraded(st->vqe, &deg);
+                if (err && vqe_err_free) vqe_err_free(err);
+            }
+            char resp[512];
+            int rn = snprintf(resp, sizeof(resp),
+                              "{\"preset\":\"%s\",\"doa_deg\":%d,\"has_doa\":%s,\"active_zone\":%u,"
+                              "\"omni_mic\":%u,\"degraded\":%s,\"frames\":%llu,\"xruns\":%llu,\"muted\":%s}",
+                              st->preset,
+                              has_doa ? (int)doa : 0,
+                              has_doa ? "true" : "false",
+                              has_zone ? (unsigned)zone : 0u,
+                              has_omni ? (unsigned)omni : 0u,
+                              deg ? "true" : "false",
+                              (unsigned long long)st->frames,
+                              (unsigned long long)st->xruns,
+                              st->muted ? "true" : "false");
+            if (rn > 0) {
+                sendto(ctl_fd, resp, (size_t)rn, MSG_DONTWAIT | MSG_NOSIGNAL, (const struct sockaddr *)&src, slen);
+            }
+        }
+    }
+}
+
+static int16_t f32_to_s16(float x) {
+    if (x != x) return 0;
+    if (x >= 1.0f) return 32767;
+    if (x <= -1.0f) return -32768;
+    return (int16_t)(x * 32768.0f);
+}
+
+static int send_pcm_f32(int fd, const struct sockaddr_un *dst, socklen_t dlen,
+                        const float *samples, size_t n, int muted) {
+    if (fd < 0 || n == 0) return 0;
+    int16_t pkt[160];
+    int sent = 0;
+    for (size_t off = 0; off < n;) {
+        size_t c = (n - off < 160) ? (n - off) : 160;
+        if (muted) {
+            memset(pkt, 0, c * sizeof(int16_t));
+        } else {
+            for (size_t i = 0; i < c; i++) pkt[i] = f32_to_s16(samples[off + i]);
+        }
+        if (sendto(fd, pkt, c * sizeof(int16_t), MSG_DONTWAIT | MSG_NOSIGNAL,
+                   (const struct sockaddr *)dst, dlen) > 0) {
+            sent = 1;
+        }
+        off += c;
+    }
+    return sent;
+}
+
+static void mark_seen(int *done, const char *sock_path, const char *preset, uint32_t mics, uint32_t spks, uint32_t rate) {
+    if (*done || !sock_path || !*sock_path) return;
+    char p[300];
+    snprintf(p, sizeof(p), "%s.seen", sock_path);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        char line[256];
+        int ln = snprintf(line, sizeof(line), "vqe-android %s mics=%u spks=%u rate=%u\n",
+                          preset, mics, spks, rate);
+        if (ln > 0) (void)write(fd, line, (size_t)ln);
+        close(fd);
+    }
+    *done = 1;
+}
+
+int main(int argc, char **argv) {
+    const char *preset = "yandexstation_2_rev1";
+    const char *models = DEFAULT_MODELS;
+    const char *mic_sock = DEFAULT_MIC_SOCK;
+    const char *ctl_sock = DEFAULT_CTL_SOCK;
+    int selftest = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--selftest") == 0) selftest = 1;
+        else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) preset = argv[++i];
+        else if (strcmp(argv[i], "--models") == 0 && i + 1 < argc) models = argv[++i];
+        else if (strcmp(argv[i], "--mic-sock") == 0 && i + 1 < argc) mic_sock = argv[++i];
+        else if (strcmp(argv[i], "--ctl-sock") == 0 && i + 1 < argc) ctl_sock = argv[++i];
+    }
+
+    signal(SIGTERM, on_sig);
+    signal(SIGINT, on_sig);
+    signal(SIGPIPE, SIG_IGN);
+
+    if (load_vqe() != 0) return 2;
+    if (selftest) return do_selftest(preset, models);
+    if (load_tinyalsa() != 0) return 2;
+
+    char chosen[64] = {0};
+    uint32_t mics = 0, spks = 0, in_rate = 0, out_rate = 0, chunk = 0;
+    void *vqe = init_vqe(preset, models, chosen, sizeof(chosen), &mics, &spks, &in_rate, &out_rate, &chunk);
+    if (!vqe) {
+        fprintf(stderr, "vqe-android: init_vqe failed\n");
+        return 3;
+    }
+
+    const unsigned int mic_hw_ch = (mics > 8) ? mics : 8u;
+    size_t mic_pcm_bytes = (size_t)chunk * 3u * mic_hw_ch * sizeof(int16_t);
+    int16_t *raw_mic = malloc(mic_pcm_bytes);
+    float *mic_f32 = malloc((size_t)chunk * mics * sizeof(float));
+    float *spk_f32 = spks ? calloc((size_t)chunk * spks, sizeof(float)) : NULL;
+    int16_t *spk_snap = malloc((size_t)chunk * 2u * sizeof(int16_t));
+    if (!raw_mic || !mic_f32 || (spks && !spk_f32) || !spk_snap) return 4;
+
+    SpkState ss;
+    pthread_mutex_init(&ss.mu, NULL);
+    ss.pcm = calloc((size_t)chunk * 2u, sizeof(int16_t));
+    ss.cap_frames = chunk;
+    ss.rate = in_rate;
+    ss.updated_ms = 0;
+    pthread_t spk_th;
+    pthread_create(&spk_th, NULL, spk_loopback_thread, &ss);
+
+    struct sockaddr_un mic_dst;
+    socklen_t mic_len = 0;
+    int mic_fd = open_dgram_dest(mic_sock, &mic_dst, &mic_len);
+    int ctl_fd = open_ctl_socket(ctl_sock);
+    int seen_done = 0;
+
+    ctl_state_t st = { .vqe = vqe, .preset = chosen, .volume = 5 };
+    fprintf(stderr, "jarvis-vqe-android: started (preset=%s hw_ch=%u vqe_mics=%u spks=%u rate=%u chunk=%u)\n",
+            chosen, mic_hw_ch, mics, spks, in_rate, chunk);
+
+    struct pcm_config mcfg;
+    memset(&mcfg, 0, sizeof(mcfg));
+    mcfg.channels = mic_hw_ch;
+    mcfg.rate = in_rate;
+    mcfg.period_size = chunk;
+    mcfg.period_count = 4;
+    mcfg.format = PCM_FORMAT_S16_LE;
+
+    struct pcm *mpcm = NULL;
+    uint32_t mic_hw_rate = in_rate;
+    uint32_t mic_decim = 1u;
+    int logged_mic = 0;
+    const float inv16 = 1.0f / 32768.0f;
+
+    while (!g_stop) {
+        poll_ctl(ctl_fd, &st);
+        if (!mpcm) {
+            if (in_rate == 16000u) {
+                mcfg.rate = 48000u;
+                mcfg.period_size = chunk * 3u;
+                mpcm = t_pcm_open(0, 1, PCM_IN, &mcfg);
+                if (mpcm && t_pcm_is_ready(mpcm)) {
+                    mic_hw_rate = 48000u;
+                    mic_decim = 3u;
+                } else {
+                    if (mpcm) {
+                        t_pcm_close(mpcm);
+                        mpcm = NULL;
+                    }
+                    mcfg.rate = in_rate;
+                    mcfg.period_size = chunk;
+                    mpcm = t_pcm_open(0, 1, PCM_IN, &mcfg);
+                    mic_hw_rate = in_rate;
+                    mic_decim = 1u;
+                }
+            } else {
+                mcfg.rate = in_rate;
+                mcfg.period_size = chunk;
+                mpcm = t_pcm_open(0, 1, PCM_IN, &mcfg);
+                mic_hw_rate = in_rate;
+                mic_decim = 1u;
+            }
+            if (!mpcm || !t_pcm_is_ready(mpcm)) {
+                fprintf(stderr, "vqe-android: pcm_open(0,1) failed: %s\n", mpcm ? t_pcm_get_error(mpcm) : "null");
+                if (mpcm) { t_pcm_close(mpcm); mpcm = NULL; }
+                usleep(250000);
+                continue;
+            }
+            if (!logged_mic) {
+                fprintf(stderr, "jarvis-vqe-android: mic pcm_open(0,1) hw_rate=%u decim=%u\n", mic_hw_rate, mic_decim);
+                logged_mic = 1;
+            }
+        }
+        uint32_t hw_frames = chunk * mic_decim;
+        unsigned int need = t_pcm_frames_to_bytes(mpcm, hw_frames);
+        if (need > mic_pcm_bytes) need = (unsigned int)mic_pcm_bytes;
+        if (t_pcm_read(mpcm, raw_mic, need) != 0) {
+            st.xruns++;
+            fprintf(stderr, "vqe-android: pcm_read err: %s\n", t_pcm_get_error(mpcm));
+            t_pcm_close(mpcm);
+            mpcm = NULL;
+            usleep(50000);
+            continue;
+        }
+        st.frames++;
+
+        if (mic_decim == 3u) {
+            const float scale = inv16 / 3.0f;
+            for (uint32_t i = 0; i < chunk; i++) {
+                size_t b0 = (size_t)(i * 3u + 0u) * mic_hw_ch;
+                size_t b1 = (size_t)(i * 3u + 1u) * mic_hw_ch;
+                size_t b2 = (size_t)(i * 3u + 2u) * mic_hw_ch;
+                for (uint32_t c = 0; c < mics; c++) {
+                    mic_f32[(size_t)i * mics + c] =
+                        ((float)raw_mic[b0 + c] + (float)raw_mic[b1 + c] + (float)raw_mic[b2 + c]) * scale;
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < chunk; i++) {
+                for (uint32_t c = 0; c < mics; c++) {
+                    mic_f32[(size_t)i * mics + c] = (float)raw_mic[(size_t)i * mic_hw_ch + c] * inv16;
+                }
+            }
+        }
+
+        if (spks > 0 && spk_f32) {
+            uint64_t now = mono_ms();
+            int fresh = 0;
+            pthread_mutex_lock(&ss.mu);
+            if (ss.updated_ms > 0 && now >= ss.updated_ms && (now - ss.updated_ms) < 200) {
+                memcpy(spk_snap, ss.pcm, (size_t)chunk * 2u * sizeof(int16_t));
+                fresh = 1;
+            }
+            pthread_mutex_unlock(&ss.mu);
+            if (fresh) {
+                for (uint32_t i = 0; i < chunk; i++) {
+                    spk_f32[(size_t)i * spks + 0] = (float)spk_snap[i * 2] * inv16;
+                    if (spks > 1) spk_f32[(size_t)i * spks + 1] = (float)spk_snap[i * 2 + 1] * inv16;
+                }
+            } else {
+                memset(spk_f32, 0, (size_t)chunk * spks * sizeof(float));
+            }
+        }
+
+        void *err = vqe_process(vqe, mic_f32, (size_t)mics * chunk,
+                                spk_f32 ? spk_f32 : mic_f32, (size_t)spks * chunk);
+        if (err) {
+            log_vqe_err("Process", err);
+            continue;
+        }
+
+        const float *vqe0 = NULL;
+        size_t vqe0_n = 0;
+        err = vqe_get_out(vqe, 6, 0, &vqe0, &vqe0_n);
+        if (!err && vqe0 && vqe0_n > 0 && vqe0_n <= 4096) {
+            if (send_pcm_f32(mic_fd, &mic_dst, mic_len, vqe0, vqe0_n, st.muted)) {
+                mark_seen(&seen_done, mic_sock, chosen, mics, spks, in_rate);
+            }
+        } else if (err && vqe_err_free) {
+            vqe_err_free(err);
+        }
+    }
+
+    if (mpcm) t_pcm_close(mpcm);
+    pthread_join(spk_th, NULL);
+    if (ctl_fd >= 0) { close(ctl_fd); unlink(ctl_sock); }
+    if (mic_fd >= 0) close(mic_fd);
+    vqe_free(vqe);
+    free(ss.pcm);
+    free(raw_mic);
+    free(mic_f32);
+    free(spk_f32);
+    free(spk_snap);
+    return 0;
+}

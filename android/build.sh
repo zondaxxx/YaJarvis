@@ -12,4 +12,7 @@ fi
 "$NDK_CLANG" -O2 -Wall -Wextra -Wl,-z,max-page-size=4096 \
     -o "$DIR/vqe-bridge-arm64" "$DIR/vqe_bridge.c"
 
-echo "Built $DIR/vqe-bridge-arm64"
+"$NDK_CLANG" -O2 -Wall -Wextra -pthread -Wl,-z,max-page-size=4096 \
+    -o "$DIR/jarvis-vqe-android-arm64" "$DIR/jarvis_vqe_android.c" -ldl -lm
+
+echo "Built $DIR/vqe-bridge-arm64 and $DIR/jarvis-vqe-android-arm64"
