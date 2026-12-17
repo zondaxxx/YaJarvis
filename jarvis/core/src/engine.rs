@@ -3590,6 +3590,7 @@ impl Engine {
                             && ((!local_timers && schedule == fastcmd::AliceSchedule::Ready)
                                 || crate::bluetooth::parse_bt_command(&command).is_some()
                                 || is_local_vol
+                                || (crate::web::station::is_available() && fastcmd::parse_station_fast(&command).is_some())
                                 || (local_timers && self.timers.matches_voice(&command, &self.store.now()))));
                     if should_pre_mute {
                         if !pre_muted {
@@ -3983,6 +3984,29 @@ impl Engine {
         }
         let t0 = Instant::now();
         let silent_tts = profile.is_classic() && profile.effective_tts_engine() == "none";
+        if crate::web::station::is_available()
+            && let Some((payload, label)) = fastcmd::parse_station_fast(&cmd)
+        {
+            quiet();
+            match rt.block_on(crate::web::station::call_action(payload)) {
+                Ok(answer) => {
+                    log::info!(
+                        "Джарвис: «{text}» → Станция Макс / {label} ({:.2} с, {from}): {answer}",
+                        t0.elapsed().as_secs_f64()
+                    );
+                    note("Станция Макс", &answer);
+                    self.iot_earcon(&cmd, true);
+                    return HandleResult::Done;
+                }
+                Err(err) => {
+                    log::info!("Джарвис: «{text}» — Станция Макс / {label} ошибка ({err})");
+                    self.leds.flash_error();
+                    self.iot_earcon(&cmd, false);
+                    note("Станция Макс", &err);
+                    return HandleResult::DoneSay(format!("Не получилось: {err}"));
+                }
+            }
+        }
         if let Some(r) = rt.block_on(self.tools.fast_local_smart_home(&cmd)) {
             quiet();
             log::info!("Джарвис: «{text}» → {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());

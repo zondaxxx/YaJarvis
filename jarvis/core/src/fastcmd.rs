@@ -35,9 +35,17 @@ re!(MUSIC_PLAY, r"^(?:включи|поставь|заведи|запусти)(?
 re!(MUSIC_WORDS, r"(музык|песн|трек|плейлист|радио|подкаст|альбом)");
 re!(NOT_MUSIC, r"(таймер|будильник|напомни|напоминани|разбуди|засеки|громкост|громче|потише|тише|пауз|блютуз|bluetooth)");
 re!(YOUTUBE, r"(?:^|\s)(?:ютуб(?:е|а)?|ютьюб(?:е|а)?|youtube|youtu be)(?:\s|$)");
-re!(STATION_SPOTIFY, r"(?:^|\s)(?:spotify|спотиф[а-я]*|спотик[а-я]*)(?:\s|$)");
+re!(STATION_SPOTIFY, r"(?:^|\s)(?:spotify|спотиф[а-я]*|спотик[а-я]*|мо[юяей]\s+волн[ауе]?)(?:\s|$)");
 re!(STATION_LAMPA, r"(?:(?:^|\s)(?:на|в|во|через|открой|запусти)\s+ламп[аеу]?(?:\s|$)|(?:фильм|кино|сериал|мультик|мультфильм)[а-я]*.*\bламп|\bламп[а-я]*.*(?:фильм|кино|сериал|мультик|мультфильм))");
 re!(STATION_TV_LED, r"(?:youtube tv|ютуб тв|apple tv|эпл тв|\bhume\b|светодиодн[а-я]*\s+(?:матриц|кольц)|led\s+(?:матриц|кольц)|экран яндекса)");
+re!(STATION_DJ_RE, r"(?:мо[юяей]\s+волн[ауе]?|дидже[яй]|dj\b)");
+re!(STATION_SPOTIFY_NAME, r"(?:^|\s)(?:spotify|спотиф[а-я]*|спотик[а-я]*)(?:\s|$)");
+re!(STATION_SPOTIFY_TRACK_AFTER, r"^(?:включи|поставь|запусти|найди|вруби|поищи)\s+(.+?)\s+(?:в|на|через)\s+(?:spotify|спотиф[а-я]*|спотик[а-я]*)(?:\s+пожалуйста)?$");
+re!(STATION_SPOTIFY_TRACK_BEFORE, r"^(?:включи|поставь|запусти|найди|вруби|поищи)\s+(?:(?:в|на|через)\s+)?(?:spotify|спотиф[а-я]*|спотик[а-я]*)\s+(.+?)(?:\s+пожалуйста)?$");
+re!(STATION_YT_TV_AFTER, r"^(?:найди|включи|поставь|поищи|открой|запусти)\s+(.+?)\s+(?:на|в|через)\s+(?:youtube\s+tv|ютуб\s+тв)(?:\s+пожалуйста)?$");
+re!(STATION_YT_TV_BEFORE, r"^(?:найди|включи|поставь|поищи|открой|запусти)\s+(?:(?:на|в|через)\s+)?(?:youtube\s+tv|ютуб\s+тв)\s+(.+?)(?:\s+пожалуйста)?$");
+re!(STATION_LAMPA_STRIP_PRE, r"^(?:(?:найди|включи|поставь|поищи|открой|запусти|покажи)\s+)*(?:(?:на|в|во|через)\s+)?(?:ламп[аеу]?\s+)?(?:(?:фильм|кино|сериал|мультфильм|мультик)[а-я]*\s+)?(?:(?:на|в|во|через)\s+ламп[аеу]?\s+)?");
+re!(STATION_LAMPA_STRIP_SUF, r"(?:\s+(?:(?:на|в|во|через)\s+)?ламп[аеу]?)?(?:\s+пожалуйста)?$");
 re!(ALICE_SCHEDULE, r"^(?:(?:разбуди|напомни|засеки)(?:\s|$)|(?:(?:поставь|заведи|запусти|включи|установи|создай)\s+)?(?:будильник|таймер|напоминание)(?:\s|$))");
 re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток)$");
 
@@ -55,6 +63,116 @@ pub fn youtube_request(text: &str) -> bool {
 pub fn station_intent(text: &str) -> bool {
     let n = norm_text(text);
     STATION_SPOTIFY.is_match(&n) || STATION_LAMPA.is_match(&n) || STATION_TV_LED.is_match(&n)
+}
+
+/// Быстрый локальный разбор команд Станции Макс (Spotify, LAMPA, YouTube TV, Apple TV)
+/// без ожидания delegation от live-модели.
+pub fn parse_station_fast(text: &str) -> Option<(serde_json::Value, &'static str)> {
+    let n = strip_lead(&norm_text(text));
+    if n.is_empty() {
+        return None;
+    }
+
+    // Явно не перехватываем бытовые команды умного дома ("включи свет", "выключи лампу").
+    let has_spotify = STATION_SPOTIFY_NAME.is_match(&n);
+    if STATION_DJ_RE.is_match(&n) && (has_spotify || !n.contains("яндекс")) {
+        return Some((serde_json::json!({"action": "spotify", "op": "dj"}), "Spotify DJ"));
+    }
+
+    if has_spotify {
+        if n.contains("пауз") || n.contains("останов") || n.contains("стоп") {
+            return Some((serde_json::json!({"action": "spotify", "op": "pause"}), "Spotify пауза"));
+        }
+        if n.contains("продолж") || n.contains("возобнов") || n.contains("дальше не") {
+            return Some((serde_json::json!({"action": "spotify", "op": "play"}), "Spotify играй"));
+        }
+        if n.contains("следующ") || n.contains("дальше") || n.contains("скип") || n.contains("переключ") {
+            return Some((serde_json::json!({"action": "spotify", "op": "next"}), "Spotify следующий"));
+        }
+        if n.contains("предыдущ") || n.contains("назад") {
+            return Some((serde_json::json!({"action": "spotify", "op": "prev"}), "Spotify предыдущий"));
+        }
+        if n.contains("лайк") || n.contains("нравится") {
+            return Some((serde_json::json!({"action": "spotify", "op": "like"}), "Spotify лайк"));
+        }
+        if matches!(
+            n.as_str(),
+            "открой спотифай" | "запусти спотифай" | "включи спотифай"
+                | "открой спотик" | "запусти спотик" | "включи спотик"
+                | "открой spotify" | "запусти spotify" | "включи spotify"
+        ) {
+            return Some((serde_json::json!({"action": "tv", "op": "launch_spotify"}), "Spotify"));
+        }
+        if let Some(cap) = STATION_SPOTIFY_TRACK_AFTER
+            .captures(&n)
+            .or_else(|| STATION_SPOTIFY_TRACK_BEFORE.captures(&n))
+        {
+            let q = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            if matches!(q, "музыку" | "плейлист" | "плейлисты" | "подборку" | "") {
+                return Some((serde_json::json!({"action": "tv", "op": "launch_spotify"}), "Spotify"));
+            }
+            let cleaned = q
+                .strip_prefix("трек ")
+                .or_else(|| q.strip_prefix("песню "))
+                .unwrap_or(q)
+                .trim();
+            if !cleaned.is_empty() {
+                return Some((
+                    serde_json::json!({"action": "spotify", "op": "play_track", "text": cleaned}),
+                    "Spotify трек",
+                ));
+            }
+        }
+        if matches!(n.split_whitespace().next(), Some("включи" | "поставь" | "запусти" | "открой")) {
+            return Some((serde_json::json!({"action": "tv", "op": "launch_spotify"}), "Spotify"));
+        }
+    }
+
+    if n.contains("apple tv") || n.contains("эпл тв") || n.split_whitespace().any(|w| w == "hume") {
+        if matches!(n.split_whitespace().next(), Some("открой" | "запусти" | "включи" | "домой" | "выйди")) {
+            return Some((serde_json::json!({"action": "tv", "op": "launch_home"}), "Apple TV"));
+        }
+    }
+
+    if let Some(cap) = STATION_YT_TV_AFTER
+        .captures(&n)
+        .or_else(|| STATION_YT_TV_BEFORE.captures(&n))
+    {
+        let q = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if !q.is_empty() {
+            return Some((
+                serde_json::json!({"action": "tv", "op": "youtube_tv_play", "text": q}),
+                "YouTube TV",
+            ));
+        }
+    }
+    if matches!(
+        n.as_str(),
+        "открой youtube tv" | "запусти youtube tv" | "включи youtube tv"
+            | "открой ютуб тв" | "запусти ютуб тв" | "включи ютуб тв"
+    ) {
+        return Some((serde_json::json!({"action": "tv", "op": "launch_youtube_tv"}), "YouTube TV"));
+    }
+
+    if STATION_LAMPA.is_match(&n) {
+        if matches!(
+            n.as_str(),
+            "открой лампу" | "запусти лампу" | "открой лампа" | "запусти лампа"
+        ) {
+            return Some((serde_json::json!({"action": "tv", "op": "launch_lampa"}), "LAMPA"));
+        }
+        let s = STATION_LAMPA_STRIP_PRE.replace(&n, "");
+        let q = STATION_LAMPA_STRIP_SUF.replace(s.trim(), "");
+        let q = q.trim();
+        if !q.is_empty() && !matches!(q, "фильм" | "кино" | "сериал" | "мультфильм" | "мультик" | "лампа" | "лампу" | "лампе") {
+            return Some((
+                serde_json::json!({"action": "tv", "op": "movie_search", "text": q}),
+                "LAMPA",
+            ));
+        }
+    }
+
+    None
 }
 
 pub fn clarification(text: &str) -> Option<&'static str> {
@@ -596,5 +714,40 @@ mod tests {
         assert!(home_command_local("найди на лампа фильм интерстеллар").is_none());
         assert!(home_command_local("включи лампу в спальне").is_some());
         assert!(alice_skill_for_opts("включи мою волну в спотифай", true, true).is_none());
+    }
+
+    #[test]
+    fn parses_station_fast_commands_without_false_positives() {
+        assert_eq!(
+            parse_station_fast("включи мою волну в спотифай"),
+            Some((serde_json::json!({"action": "spotify", "op": "dj"}), "Spotify DJ"))
+        );
+        assert_eq!(
+            parse_station_fast("Джарвис, включи мою волну"),
+            Some((serde_json::json!({"action": "spotify", "op": "dj"}), "Spotify DJ"))
+        );
+        assert_eq!(
+            parse_station_fast("включи Daft Punk в спотифай"),
+            Some((serde_json::json!({"action": "spotify", "op": "play_track", "text": "daft punk"}), "Spotify трек"))
+        );
+        assert_eq!(
+            parse_station_fast("поставь на паузу в спотифай"),
+            Some((serde_json::json!({"action": "spotify", "op": "pause"}), "Spotify пауза"))
+        );
+        assert_eq!(
+            parse_station_fast("найди на лампе фильм Интерстеллар"),
+            Some((serde_json::json!({"action": "tv", "op": "movie_search", "text": "интерстеллар"}), "LAMPA"))
+        );
+        assert_eq!(
+            parse_station_fast("открой apple tv"),
+            Some((serde_json::json!({"action": "tv", "op": "launch_home"}), "Apple TV"))
+        );
+        assert_eq!(
+            parse_station_fast("включи киберпанк на ютуб тв"),
+            Some((serde_json::json!({"action": "tv", "op": "youtube_tv_play", "text": "киберпанк"}), "YouTube TV"))
+        );
+        assert!(parse_station_fast("включи свет").is_none());
+        assert!(parse_station_fast("выключи лампу в спальне").is_none());
+        assert!(parse_station_fast("какая сегодня погода").is_none());
     }
 }
