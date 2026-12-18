@@ -666,7 +666,7 @@ impl Tools {
             }
         });
         let station_line = if crate::web::station::is_available() {
-            "\nСтанция Макс подключена к LG ТВ по HDMI 1 (а на HDMI 2 подключена PlayStation) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Музыку по умолчанию всегда включай в Spotify через station_control: конкретный трек/артист — spotify_play (короткий query 2-5 слов), музыка по настроению/занятию/жанру («музыка для секса», «для сна», «романтическая музыка») — spotify_playlist (короткий query 2-4 слова без запятых и описаний), «Моя волна»/DJ — spotify_dj; ytmusic_play вызывай ТОЛЬКО если явно попросили YouTube Music. Телевизором и HDMI-входами (вкл/выкл ТВ, переключить на PlayStation/HDMI 2 или Станцию/HDMI 1, громкость ТВ) управляй через station_control (tv_control). При фразе «режим игры» / «игровой режим» вызывай station_control(action=\"scene\", scene=\"gaming\") — он сам включит ТВ, PlayStation (HDMI 2), подсветку комнаты, волну DJ в Spotify и геймпад на матрице. Для фильмов («найди на лампа фильм …»), ТВ-приложений, пульта, других сценариев и подсветки/матрицы тоже всегда вызывай station_control."
+            "\nСтанция Макс подключена к LG ТВ по HDMI 1 (а на HDMI 2 подключена PlayStation) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Музыку по умолчанию всегда включай в Spotify через station_control: конкретный трек/артист — spotify_play (короткий query 2-5 слов), музыка по настроению/занятию/жанру («музыка для секса», «для сна», «романтическая музыка») — spotify_playlist (короткий query 2-4 слова без запятых и описаний), «Моя волна»/DJ — spotify_dj; ytmusic_play вызывай ТОЛЬКО если явно попросили YouTube Music. Телевизором и HDMI-входами (вкл/выкл ТВ, переключить на PlayStation/HDMI 2 или Станцию/HDMI 1, громкость ТВ, усыпить PS) управляй через station_control (tv_control). При фразе «режим игры» / «игровой режим» вызывай station_control(action=\"scene\", scene=\"gaming\") — он сам включит ТВ, PlayStation (HDMI 2), подсветку комнаты, волну DJ в Spotify и геймпад на матрице. При фразе «выключи игровой режим» / «я закончил играть» вызывай station_control(action=\"scene\", scene=\"gaming_off\") — НЕ выключай свет/подсветку и НЕ останавливай музыку, а после вызова спроси пользователя про телевизор (выключить или переключить на Станцию). Для фильмов («найди на лампа фильм …»), ТВ-приложений, пульта, других сценариев и подсветки/матрицы тоже всегда вызывай station_control."
         } else {
             ""
         };
@@ -1174,6 +1174,7 @@ impl Tools {
                 Err(e) => return e,
             };
             let is_gaming = payload["action"] == "scene" && payload["op"] == "gaming";
+            let is_gaming_off = payload["action"] == "scene" && payload["op"] == "gaming_off";
             let (station_res, podsvetka_res) = if is_gaming {
                 tokio::join!(
                     crate::web::station::call_action(payload),
@@ -1185,7 +1186,11 @@ impl Tools {
             return match station_res {
                 Ok(msg) => {
                     log::info!("инструмент station_control → {msg}");
-                    if let Some(ha_msg) = podsvetka_res {
+                    if is_gaming_off {
+                        format!(
+                            "{msg}. Коротко подтверди, что PlayStation отправлена в покой, матрица возвращена в обычный режим, а музыка и подсветка оставлены — и ОБЯЗАТЕЛЬНО спроси у пользователя, что сделать с телевизором (выключить, переключить на Станцию или оставить)."
+                        )
+                    } else if let Some(ha_msg) = podsvetka_res {
                         log::info!("gaming подсветка HA → {ha_msg}");
                         format!("{msg}; {ha_msg}. Коротко подтверди пользователю.")
                     } else {
@@ -1889,6 +1894,14 @@ mod tests {
             json!({"action": "scene", "op": "gaming"})
         );
         assert_eq!(
+            build_station_payload(&json!({"action": "scene", "scene": "gaming_off"})).unwrap(),
+            json!({"action": "scene", "op": "gaming_off"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "tv_control", "op": "ps_standby"})).unwrap(),
+            json!({"action": "tv", "op": "cec_ps_standby"})
+        );
+        assert_eq!(
             build_station_payload(&json!({"action": "tv_control", "op": "hdmi_ps"})).unwrap(),
             json!({"action": "tv", "op": "cec_hdmi_ps"})
         );
@@ -2077,6 +2090,7 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
             let mapped = match op.as_str() {
                 "power_on" => "cec_power_on",
                 "power_off" => "cec_power_off",
+                "ps_standby" | "playstation_off" => "cec_ps_standby",
                 "hdmi_station" | "hdmi_1" => "cec_hdmi_station",
                 "hdmi_ps" | "hdmi_2" | "playstation" => "cec_hdmi_ps",
                 "hdmi_3" => "cec_hdmi_3",
@@ -2084,13 +2098,13 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
                 "vol_up" => "cec_vol_up",
                 "vol_down" => "cec_vol_down",
                 "mute" => "cec_mute",
-                _ => return Err("Укажи op для ТВ: power_on, power_off, hdmi_station, hdmi_ps, hdmi_3, hdmi_4, vol_up, vol_down или mute.".into()),
+                _ => return Err("Укажи op для ТВ: power_on, power_off, ps_standby, hdmi_station, hdmi_ps, hdmi_3, hdmi_4, vol_up, vol_down или mute.".into()),
             };
             Ok(json!({"action": "tv", "op": mapped}))
         }
         "scene" => {
             let sc = field("scene");
-            if !matches!(sc.as_str(), "cinema" | "gaming" | "sleep" | "morning" | "work" | "pomodoro" | "weather") {
+            if !matches!(sc.as_str(), "cinema" | "gaming" | "gaming_off" | "sleep" | "morning" | "work" | "pomodoro" | "weather") {
                 return Err("Неизвестный сценарий комнаты.".into());
             }
             Ok(json!({"action": "scene", "op": sc}))

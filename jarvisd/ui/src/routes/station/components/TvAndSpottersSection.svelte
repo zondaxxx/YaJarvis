@@ -254,7 +254,7 @@
         <span class={`${styles.pill} ${pomoSec > 0 ? styles.acc : ""}`}>{pomoSec > 0 ? `Помодоро ${Math.ceil(pomoSec / 60)} мин` : "Готово"}</span>
       </div>
       <div class="row">
-        {#each [["cinema", "Кино"], ["gaming", "Режим игры"], ["sleep", "Сон"], ["morning", "Утро"], ["work", "Фокус"], ["pomodoro", "Помодоро 25м"], ["weather", "Погода"]] as [scId, scLbl]}
+        {#each [["cinema", "Кино"], ["gaming", "Режим игры"], ["gaming_off", "Стоп игры"], ["sleep", "Сон"], ["morning", "Утро"], ["work", "Фокус"], ["pomodoro", "Помодоро 25м"], ["weather", "Погода"]] as [scId, scLbl]}
           <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "scene", op: scId })}>{scLbl}</button>
         {/each}
       </div>
