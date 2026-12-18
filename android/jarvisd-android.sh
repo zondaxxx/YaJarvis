@@ -38,6 +38,7 @@ start_all() {
         exit 1
     fi
     setup_dns_redirect
+    command -v tinymix >/dev/null 2>&1 && tinymix 48 3 >/dev/null 2>&1 || true
     start_one jarvisd "$DATA_DIR/jarvisd" -data "$DATA_DIR" -mic "$MIC_SOCK" -listen "$LISTEN"
     if [ -f "$DATA_DIR/no-alice" ] && [ -x "$DATA_DIR/jarvis-vqe-android" ]; then
         start_one jarvis-vqe-android "$DATA_DIR/jarvis-vqe-android" --mic-sock "$MIC_SOCK" --ctl-sock "$CTL_SOCK"
