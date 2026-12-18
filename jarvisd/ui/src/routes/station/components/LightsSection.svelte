@@ -46,9 +46,19 @@
     ["anger", "Злость"],
   ];
 
+  const RING_PATTERNS = [
+    ["spectrum", "Спектр"],
+    ["pulse", "Пульсация"],
+    ["comet", "Комета"],
+    ["dual_wave", "Две волны"],
+    ["ambient", "Фоновый свет"],
+  ];
+
   const faceThumbs = import.meta.glob("./max-faces/*.png", { eager: true, import: "default", query: "?url" });
 
   let { data, busy, runAction, setBusyInput } = $props();
+
+  let gifError = $state("");
 
   let matrixTextDraft = $state(null);
   let infoTextDraft = $state("");
@@ -122,6 +132,31 @@
     setBusyInput(false);
     void runAction({ action: "alert", text: txt, duration: 10, ring_color: "38bdf8", sound: alertSound });
   }
+
+  async function handleGifUpload(event) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    gifError = "";
+    if (!file) return;
+    if (file.size > 65536) {
+      gifError = "Файл больше 64 КБ — сожми GIF до 25×16";
+      input.value = "";
+      return;
+    }
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
+        reader.readAsDataURL(file);
+      });
+      await runAction({ action: "matrix", op: "gif_upload", text: dataUrl });
+    } catch (e) {
+      gifError = String(e?.message || e);
+    } finally {
+      input.value = "";
+    }
+  }
 </script>
 
 <section class="sec">
@@ -164,6 +199,19 @@
             disabled={busy}
             onclick={() => void runAction({ action: "matrix", op: "set", ring_theme: thId })}
           >{thLbl}</button>
+        {/each}
+      </div>
+
+      <div class={styles.chips}>
+        <span class="meta">Эффект музыки:</span>
+        {#each RING_PATTERNS as [pId, pLbl] (pId)}
+          <button
+            type="button"
+            class={styles.chipBtn}
+            aria-pressed={(mx.ring_pattern || "spectrum") === pId}
+            disabled={busy}
+            onclick={() => void runAction({ action: "matrix", op: "set", ring_pattern: pId })}
+          >{pLbl}</button>
         {/each}
       </div>
 
@@ -223,7 +271,7 @@
       </div>
 
       <div class="seg">
-        {#each [["auto", "Авто-спектр"], ["face", "Лицо"], ["info", "Инфо + часы"], ["viz", "Всегда спектр"], ["text", "Строка"], ["icon", "Иконка"], ["stock", "Сток"]] as [mId, mLbl]}
+        {#each [["auto", "Авто-спектр"], ["face", "Лицо"], ["gif", "GIF"], ["info", "Инфо + часы"], ["viz", "Всегда спектр"], ["text", "Строка"], ["icon", "Иконка"], ["stock", "Сток"]] as [mId, mLbl]}
           <button
             type="button"
             class:on={(mx.mode || "auto") === mId}
@@ -273,6 +321,14 @@
             >{mLbl}</button>
           {/each}
         </div>
+
+        <label class={styles.gifRow}>
+          <span class="meta">Загрузить GIF 25×16 (до 64 КБ)</span>
+          <input type="file" accept="image/gif,.gif" disabled={busy} onchange={handleGifUpload} />
+        </label>
+        {#if gifError}
+          <p class={styles.gifErr} role="alert">{gifError}</p>
+        {/if}
       </div>
 
       <div class={styles.chips}>

@@ -423,6 +423,28 @@
   background: #090b10;
 }
 
+.gifRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.gifRow input[type="file"] {
+  font-size: 12px;
+  color: var(--fg2);
+  max-width: 100%;
+}
+
+.gifErr {
+  margin: 0;
+  font-size: 12px;
+  color: var(--bad);
+}
+
 @media (max-width: 720px) {
   .hero {
     grid-template-columns: minmax(0, 1fr);

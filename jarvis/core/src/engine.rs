@@ -481,6 +481,7 @@ pub struct Engine {
     phrases: crate::phrasespot::Phrases,
     last_error_notice: Mutex<Option<(String, Instant)>>,
     last_music_cmd: Mutex<Option<(&'static str, Instant)>>,
+    last_station_pause: Mutex<Option<Instant>>,
     error_speaking: AtomicBool,
     alarm_preview: AtomicBool,
     alarm_preview_provider: Mutex<Option<String>>,
@@ -1115,7 +1116,7 @@ impl Engine {
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
-            last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
+            last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), last_station_pause: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
             alarm_preview_provider: Mutex::default(),
             alarm_stream: Mutex::default(),
@@ -1490,12 +1491,14 @@ impl Engine {
                             || live.is_some()
                             || e.music_playing()
                             || e.music.paused_recently()
+                            || e.station_media_playing()
+                            || e.station_media_paused()
                             || (e.store.wake_enabled() && e.host.wake_access_active.load(Ordering::Acquire))
                             || offline_home
                             || e.timers.is_ringing()
                             || e.saying.load(Ordering::Relaxed)
                         {
-                            let quiet_music = !busy && live.is_none() && e.music_playing();
+                            let quiet_music = !busy && live.is_none() && (e.music_playing() || e.station_media_playing());
                             match spot_feed_input(&raw, e.store.mic_gain_db(), quiet_music) {
                                 Some(pcm) => c.feed(&pcm),
                                 None => c.feed(&raw),
@@ -1807,24 +1810,47 @@ impl Engine {
     }
 
     /// Встроенный распознаватель услышал команду, пока Джарвис занят или звенит таймер/играет музыка.
+    fn station_media_playing(&self) -> bool {
+        crate::web::station::is_available()
+            && (std::path::Path::new("/data/local/tmp/spotify_tv.active").exists()
+                || std::path::Path::new("/data/local/tmp/video_tv.active").exists())
+    }
+
+    fn station_media_paused(&self) -> bool {
+        self.last_station_pause
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+    }
+
+    fn note_station_playback_payload(&self, payload: &serde_json::Value) {
+        if payload["action"].as_str() == Some("spotify") {
+            match payload["op"].as_str() {
+                Some("pause") => *self.last_station_pause.lock().unwrap() = Some(Instant::now()),
+                Some("play" | "dj" | "play_track") => *self.last_station_pause.lock().unwrap() = None,
+                _ => {}
+            }
+        }
+    }
+
     fn on_command(self: &Arc<Self>, phrase: &str) {
         if self.alarm_requires_button() {
             log::info!("команды: игнорирую «{phrase}» — будильник выключается только кнопкой паузы на колонке");
             return;
         }
         let talking = self.talking();
+        let any_music = self.music_playing() || self.station_media_playing();
+        let any_paused = self.music.paused_recently() || self.station_media_paused();
         log::info!(
-            "команды: распознаватель услышал «{phrase}» (разговор={talking}, музыка={}, пауза={})",
-            self.music_playing(),
-            self.music.paused_recently()
+            "команды: распознаватель услышал «{phrase}» (разговор={talking}, музыка={any_music}, пауза={any_paused})"
         );
         let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
         match classify_spot_command_with(
             phrase,
             talking,
             self.timers.is_ringing(),
-            self.music_playing(),
-            self.music.paused_recently(),
+            any_music,
+            any_paused,
             allow_home,
         ) {
             SpotAction::Ignore => {
@@ -1846,6 +1872,14 @@ impl Engine {
             }
             SpotAction::StopAll => {
                 self.stop_voice("голосовая команда «стоп»");
+                if crate::web::station::is_available()
+                    && std::path::Path::new("/data/local/tmp/spotify_tv.active").exists()
+                {
+                    *self.last_station_pause.lock().unwrap() = Some(Instant::now());
+                    self.rt.spawn(async {
+                        let _ = crate::web::station::call_action(serde_json::json!({"action": "spotify", "op": "pause"})).await;
+                    });
+                }
                 self.journal.note("стоп", phrase, "");
             }
             SpotAction::DismissTimer => {
@@ -1859,6 +1893,14 @@ impl Engine {
             SpotAction::StopSpeaking => {
                 log::info!("Джарвис: «{phrase}» — стоп (встроенный распознаватель)");
                 self.stop_voice(&format!("сказали «{phrase}»"));
+                if crate::web::station::is_available()
+                    && std::path::Path::new("/data/local/tmp/spotify_tv.active").exists()
+                {
+                    *self.last_station_pause.lock().unwrap() = Some(Instant::now());
+                    self.rt.spawn(async {
+                        let _ = crate::web::station::call_action(serde_json::json!({"action": "spotify", "op": "pause"})).await;
+                    });
+                }
                 self.journal.note("стоп", phrase, "");
             }
             SpotAction::MusicTransport(op) => {
@@ -1870,6 +1912,45 @@ impl Engine {
                 }
                 if !self.claim_voice_music_transport(op) {
                     log::info!("команды: «{phrase}» ({op}) уже выполнена — пропускаю дубль");
+                    return;
+                }
+                if !self.music_playing() && !self.music.paused_recently() && crate::web::station::is_available() {
+                    let spotify_on = std::path::Path::new("/data/local/tmp/spotify_tv.active").exists() || self.station_media_paused();
+                    let video_on = std::path::Path::new("/data/local/tmp/video_tv.active").exists();
+                    let payload = if video_on && !spotify_on && matches!(op, "pause" | "resume") {
+                        serde_json::json!({"action": "tv", "op": "remote_key", "key": "play_pause"})
+                    } else {
+                        let sop = match op {
+                            "resume" => "play",
+                            other => other,
+                        };
+                        serde_json::json!({"action": "spotify", "op": sop})
+                    };
+                    if op == "pause" {
+                        *self.last_station_pause.lock().unwrap() = Some(Instant::now());
+                    } else if op == "resume" {
+                        *self.last_station_pause.lock().unwrap() = None;
+                    }
+                    log::info!("Джарвис: «{phrase}» → Станция Макс / транспорт {op} (встроенный распознаватель)");
+                    let me = self.clone();
+                    let phrase_owned = phrase.to_owned();
+                    let ok_sound = if op == "pause" { crate::sounds::Sound::TurnOff } else { crate::sounds::Sound::TurnOn };
+                    self.rt.spawn(async move {
+                        match crate::web::station::call_action(payload).await {
+                            Ok(answer) => {
+                                me.journal.note("Станция Макс", &phrase_owned, &answer);
+                                if !me.talking() {
+                                    let sm = me.clone();
+                                    let _ = tokio::task::spawn_blocking(move || sm.play_sound(ok_sound)).await;
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!("команды: Станция Макс «{phrase_owned}» ({op}): {err}");
+                                me.leds.flash_error();
+                                me.journal.note("Станция Макс", &phrase_owned, &err);
+                            }
+                        }
+                    });
                     return;
                 }
                 log::info!("Джарвис: «{phrase}» — музыка: {op} (встроенный распознаватель)");
@@ -3998,6 +4079,7 @@ impl Engine {
             && let Some((payload, label)) = fastcmd::parse_station_fast(&cmd)
         {
             quiet();
+            self.note_station_playback_payload(&payload);
             match rt.block_on(crate::web::station::call_action(payload)) {
                 Ok(answer) => {
                     log::info!(

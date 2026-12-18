@@ -480,6 +480,8 @@ impl St {
         if self.active_marker.as_deref() == next {
             return;
         }
+        let prev_listening = self.active_marker.as_deref() == Some("listening");
+        let next_listening = next == Some("listening");
         match next {
             Some(name) if !name.is_empty() => {
                 let _ = std::fs::write(JARVIS_LED_MARKER, name);
@@ -491,12 +493,26 @@ impl St {
                 self.active_marker = None;
             }
         }
+        if !prev_listening && next_listening {
+            let _ = std::thread::Builder::new()
+                .name("aduck-on".into())
+                .spawn(crate::speakervol::android_listen_duck_begin);
+        } else if prev_listening && !next_listening {
+            let _ = std::thread::Builder::new()
+                .name("aduck-off".into())
+                .spawn(crate::speakervol::android_listen_duck_end);
+        }
     }
 
     fn clear_active_marker(&mut self) {
-        if self.active_marker.take().is_some() {
+        if let Some(prev) = self.active_marker.take() {
             let _ = std::fs::remove_file(JARVIS_LED_MARKER);
             crate::max_expression::reset_file();
+            if prev == "listening" {
+                let _ = std::thread::Builder::new()
+                    .name("aduck-off".into())
+                    .spawn(crate::speakervol::android_listen_duck_end);
+            }
         }
     }
 

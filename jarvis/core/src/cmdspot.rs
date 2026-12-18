@@ -147,6 +147,9 @@ fn elf_arch(path: &Path) -> Option<(u8, u16)> {
 
 #[cfg(target_os = "linux")]
 fn prepare_spotcmd(path: &Path) -> Result<(), &'static str> {
+    if Path::new("/system/bin/linker64").is_file() && path.is_file() {
+        return Ok(());
+    }
     let library = Path::new("/system/vendor/quasar/libs/libyandex_evil.so");
     let arch = elf_arch(library).ok_or("штатная библиотека команд недоступна")?;
     let loader = match arch {
@@ -196,7 +199,27 @@ impl CmdSpotter {
         path.exists().then(|| CmdSpotter {
             path,
             model: None,
-            words: station_words(),
+            words: station_words().or_else(|| {
+                Path::new("/system/bin/linker64").is_file().then(|| {
+                    [
+                        "включи свет",
+                        "выключи свет",
+                        "стоп",
+                        "хватит",
+                        "пауза",
+                        "продолжи",
+                        "громче",
+                        "тише",
+                        "дальше",
+                        "следующий",
+                        "лайк",
+                        "дизлайк",
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+                })
+            }),
             on_hit,
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
@@ -204,6 +227,9 @@ impl CmdSpotter {
     }
 
     pub fn new_with_model(data: &Path, model: PathBuf, on_hit: OnHit) -> Option<CmdSpotter> {
+        if Path::new("/system/bin/linker64").is_file() {
+            return None;
+        }
         let path = data.join("spotcmd");
         #[cfg(target_os = "linux")]
         if let Err(reason) = prepare_spotcmd(&path) {

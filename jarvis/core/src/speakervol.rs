@@ -643,6 +643,51 @@ pub fn duck_end() {
     }
 }
 
+static ANDROID_DUCK: LazyLock<Mutex<Option<(i64, i64)>>> = LazyLock::new(Mutex::default);
+
+fn android_external_media_playing() -> bool {
+    Path::new("/data/local/tmp/spotify_tv.active").exists()
+        || Path::new("/data/local/tmp/video_tv.active").exists()
+        || Path::new("/data/local/tmp/airplay.active").exists()
+}
+
+pub(crate) fn android_duck_target(cur: i64) -> Option<i64> {
+    if cur < 14 {
+        return None;
+    }
+    let ducked = (cur * 45 / 100).max(6);
+    (ducked < cur).then_some(ducked)
+}
+
+/// Временно приглушить внешнюю музыку (Spotify/ТВ/AirPlay) на Android во время прослушивания команды.
+pub fn android_listen_duck_begin() {
+    if !has_android_media() || !android_external_media_playing() || is_muted() || is_alarm_vol_active() {
+        return;
+    }
+    {
+        if ANDROID_DUCK.lock().unwrap().is_some() {
+            return;
+        }
+    }
+    let Some(cur) = android_media_get() else { return };
+    let Some(ducked) = android_duck_target(cur) else { return };
+    if android_media_set(ducked).is_ok() {
+        let actual = android_media_get().unwrap_or(ducked);
+        *ANDROID_DUCK.lock().unwrap() = Some((cur, actual));
+    }
+}
+
+/// Восстановить громкость Android после выхода из режима прослушивания, если её не меняли вручную.
+pub fn android_listen_duck_end() {
+    let Some((pre, ducked)) = ANDROID_DUCK.lock().unwrap().take() else { return };
+    if !has_android_media() {
+        return;
+    }
+    if android_media_get().is_some_and(|now| (now - ducked).abs() <= 1) {
+        let _ = android_media_set(pre);
+    }
+}
+
 fn amixer_set(args: &[&str]) -> Result<(), String> {
     if has_android_media() {
         for &arg in args {
@@ -1514,6 +1559,15 @@ mod voice_step_tests {
         assert_eq!(parse_android_media_volume("[v] volume is 55 in range [0..100]"), Some(55));
         assert_eq!(parse_android_media_volume("[v] volume is 120 in range [0..100]"), Some(100));
         assert_eq!(parse_android_media_volume("error"), None);
+    }
+
+    #[test]
+    fn computes_android_duck_target_safely() {
+        assert_eq!(android_duck_target(25), Some(11));
+        assert_eq!(android_duck_target(60), Some(27));
+        assert_eq!(android_duck_target(14), Some(6));
+        assert_eq!(android_duck_target(10), None);
+        assert_eq!(android_duck_target(0), None);
     }
 
     #[test]
