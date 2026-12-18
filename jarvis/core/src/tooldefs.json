@@ -495,18 +495,19 @@
   "type": "function"
  },
  "station_control": {
-  "description": "Управление возможностями Яндекс Станции Макс и ТВ-лаунчером: поиск и запуск фильмов/сериалов в LAMPA («найди на лампа фильм Интерстеллар»), вся музыка по умолчанию идёт в Spotify — треки через spotify_play («включи <трек>»), музыка по настроению/занятию/жанру/плейлистам («музыка для секса», «для сна», «романтическая музыка», «лоу-фай») через spotify_playlist, Моя волна/DJ через spotify_dj; ytmusic_play используй ТОЛЬКО если пользователь прямо сказал «YouTube Music». Также YouTube TV, ТВ-приложения, пульт, сценарии, LED-матрица и 24-LED кольцо.",
+  "description": "Управление возможностями Яндекс Станции Макс и ТВ-лаунчером: поиск и запуск фильмов/сериалов в LAMPA («найди на лампа фильм Интерстеллар»), вся музыка по умолчанию идёт в Spotify — треки через spotify_play («включи <трек>»), музыка по настроению/занятию/жанру/плейлистам («музыка для секса», «для сна», «романтическая музыка», «лоу-фай») через spotify_playlist, Моя волна/DJ через spotify_dj; ytmusic_play используй ТОЛЬКО если пользователь прямо сказал «YouTube Music». Управление телевизором LG и HDMI-входами (вкл/выкл ТВ, PlayStation/HDMI 2, Станция/HDMI 1, громкость ТВ) через tv_control. Сцены комнаты (в т.ч. «режим игры» — scene: gaming включает ТВ, PlayStation на HDMI 2, подсветку, Spotify DJ и геймпад на матрице). Также YouTube TV, ТВ-приложения, пульт, LED-матрица и 24-LED кольцо.",
   "name": "station_control",
   "parameters": {
    "properties": {
     "action": {
-     "description": "Что сделать: lampa_movie (фильм/сериал в LAMPA, нужен query), spotify_dj (ТОЛЬКО Моя волна / DJ / рекомендации без темы), spotify_play (конкретный трек или артист в Spotify, нужен короткий query 2-5 слов), spotify_playlist (плейлист или музыка по настроению/занятию/жанру в Spotify: «музыка для секса», «музыка для сна», «романтическая музыка», нужен короткий query 2-4 слова БЕЗ запятых), spotify_control (op: play|pause|play_pause|next|prev|like|radio — радио по треку), youtube_tv (видео в YouTube TV, нужен query), ytmusic_play (ТОЛЬКО если явно попросили YouTube Music), ytmusic_control (op: stop|next|prev), open_app (app: apple_tv|lampa|youtube_tv|spotify|yandex|screensaver), remote_key (key: up|down|left|right|ok|back|home|menu|play_pause|vol_up|vol_down|mute|sleep|wake|seek_fwd|seek_back), remote_text (text), tv_seek (seconds: +вперёд/-назад), scene (scene: cinema|sleep|morning|work|pomodoro|weather), matrix (mode: auto|face|gif|viz|info|text|icon|stock|off + gif_preset/face_skin/jarvis_face/text/icon/brightness/viz_style/ring_viz/ring_theme/ring_pattern), ring_color (color: #RRGGBB или off, либо pattern), alert (text + sound: chime|tts|none)",
+     "description": "Что сделать: lampa_movie (фильм/сериал в LAMPA, нужен query), spotify_dj (ТОЛЬКО Моя волна / DJ / рекомендации без темы), spotify_play (конкретный трек или артист в Spotify, нужен короткий query 2-5 слов), spotify_playlist (плейлист или музыка по настроению/занятию/жанру в Spotify: «музыка для секса», «музыка для сна», «романтическая музыка», нужен короткий query 2-4 слова БЕЗ запятых), spotify_control (op: play|pause|play_pause|next|prev|like|radio — радио по треку), tv_control (op: power_on|power_off|hdmi_station|hdmi_ps|hdmi_3|hdmi_4|vol_up|vol_down|mute — управление ТВ и HDMI по CEC), youtube_tv (видео в YouTube TV, нужен query), ytmusic_play (ТОЛЬКО если явно попросили YouTube Music), ytmusic_control (op: stop|next|prev), open_app (app: apple_tv|lampa|youtube_tv|spotify|yandex|screensaver), remote_key (key: up|down|left|right|ok|back|home|menu|play_pause|vol_up|vol_down|mute|sleep|wake|seek_fwd|seek_back), remote_text (text), tv_seek (seconds: +вперёд/-назад), scene (scene: cinema|gaming|sleep|morning|work|pomodoro|weather), matrix (mode: auto|face|gif|viz|info|text|icon|stock|off + gif_preset/face_skin/jarvis_face/text/icon/brightness/viz_style/ring_viz/ring_theme/ring_pattern), ring_color (color: #RRGGBB или off, либо pattern), alert (text + sound: chime|tts|none)",
      "enum": [
       "lampa_movie",
       "spotify_dj",
       "spotify_play",
       "spotify_playlist",
       "spotify_control",
+      "tv_control",
       "youtube_tv",
       "ytmusic_play",
       "ytmusic_control",
@@ -526,7 +527,7 @@
      "type": "string"
     },
     "op": {
-     "description": "Операция для spotify_control (play, pause, play_pause, next, prev, like, radio — радио по треку) или ytmusic_control (stop, next, prev)",
+     "description": "Операция для spotify_control (play, pause, play_pause, next, prev, like, radio — радио по треку), tv_control (power_on, power_off, hdmi_station, hdmi_ps, hdmi_3, hdmi_4, vol_up, vol_down, mute) или ytmusic_control (stop, next, prev)",
      "type": "string"
     },
     "app": {
@@ -546,7 +547,7 @@
      "type": "string"
     },
     "scene": {
-     "description": "Сценарий комнаты: cinema, sleep, morning, work, pomodoro, weather",
+     "description": "Сценарий комнаты: cinema, gaming (режим игры: ТВ, PlayStation на HDMI 2, подсветка, Spotify DJ и геймпад на матрице), sleep, morning, work, pomodoro, weather",
      "type": "string"
     },
     "mode": {
@@ -554,7 +555,7 @@
      "type": "string"
     },
     "gif_preset": {
-     "description": "Встроенный пресет GIF-анимации для матрицы: fire, matrix, cat, space, heart, eq, eyes, wave",
+     "description": "Встроенный пресет GIF-анимации для матрицы: fire, matrix, cat, space, heart, eq, eyes, wave, gamepad",
      "type": "string"
     },
     "face_skin": {

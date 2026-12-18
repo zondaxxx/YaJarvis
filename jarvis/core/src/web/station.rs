@@ -2,7 +2,7 @@
 //! Переводит статус и действия управления железом, ТВ, LED и плеерами в защищённый API Джарвиса.
 
 use super::reply;
-use axum::{Json, http::StatusCode, response::Response};
+use axum::{Json, extract::State, http::StatusCode, response::Response};
 use serde_json::{Value, json};
 use std::{sync::OnceLock, time::Duration};
 
@@ -160,7 +160,7 @@ pub async fn status() -> Response {
 }
 
 /// Передаёт действие управления в `alice-agent`.
-pub async fn action(Json(body): Json<Value>) -> Response {
+pub async fn action(State(app): State<super::App>, Json(body): Json<Value>) -> Response {
     let (base, token) = match config() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -170,7 +170,17 @@ pub async fn action(Json(body): Json<Value>) -> Response {
             );
         }
     };
-    let (code, val) = post_action_with(&base, &token, body).await;
+    let is_gaming = body.get("action").and_then(Value::as_str) == Some("scene")
+        && body.get("op").and_then(Value::as_str) == Some("gaming");
+    let (code, val) = if is_gaming {
+        let ((code, val), _) = tokio::join!(
+            post_action_with(&base, &token, body),
+            crate::tools::enable_gaming_podsvetka(&app.plugins)
+        );
+        (code, val)
+    } else {
+        post_action_with(&base, &token, body).await
+    };
     reply(code, val)
 }
 

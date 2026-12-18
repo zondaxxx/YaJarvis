@@ -63,6 +63,7 @@
     ["eq", "Эквалайзер"],
     ["eyes", "Киберглаза"],
     ["wave", "Волна"],
+    ["gamepad", "Геймпад"],
   ];
 
   const faceThumbs = import.meta.glob("./max-faces/*.png", { eager: true, import: "default", query: "?url" });

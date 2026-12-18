@@ -116,6 +116,15 @@
         <span class={`${styles.pill} ${tv.spotify_installed ? styles.ok : ""}`}>Spotify TV</span>
       </div>
       <div class="row">
+        <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "tv", op: "cec_power_on" })}>ТВ Вкл</button>
+        <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "tv", op: "cec_power_off" })}>ТВ Выкл</button>
+        <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "tv", op: "cec_hdmi_station" })}>HDMI 1 · Станция</button>
+        <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "tv", op: "cec_hdmi_ps" })}>HDMI 2 · PlayStation</button>
+        <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "tv", op: "cec_vol_down" })}>ТВ -</button>
+        <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "tv", op: "cec_mute" })}>ТВ Mute</button>
+        <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "tv", op: "cec_vol_up" })}>ТВ +</button>
+      </div>
+      <div class="row">
         <button type="button" class="btn sm" disabled={busy || !tv.projectivy_installed} onclick={() => void runAction({ action: "tv", op: "launch_home" })}>Apple TV</button>
         <button type="button" class="btn sm" disabled={busy || !ytReady} onclick={() => void runAction({ action: "tv", op: "launch_youtube_tv" })}>YouTube TV</button>
         <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "tv", op: "launch_lampa" })}>LAMPA</button>
@@ -245,7 +254,7 @@
         <span class={`${styles.pill} ${pomoSec > 0 ? styles.acc : ""}`}>{pomoSec > 0 ? `Помодоро ${Math.ceil(pomoSec / 60)} мин` : "Готово"}</span>
       </div>
       <div class="row">
-        {#each [["cinema", "Кино"], ["sleep", "Сон"], ["morning", "Утро"], ["work", "Фокус"], ["pomodoro", "Помодоро 25м"], ["weather", "Погода"]] as [scId, scLbl]}
+        {#each [["cinema", "Кино"], ["gaming", "Режим игры"], ["sleep", "Сон"], ["morning", "Утро"], ["work", "Фокус"], ["pomodoro", "Помодоро 25м"], ["weather", "Погода"]] as [scId, scLbl]}
           <button type="button" class="btn sm" disabled={busy} onclick={() => void runAction({ action: "scene", op: scId })}>{scLbl}</button>
         {/each}
       </div>
