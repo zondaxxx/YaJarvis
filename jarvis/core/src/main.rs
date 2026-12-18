@@ -732,7 +732,7 @@ async fn run(f: Flags, store: settings::Store) {
             buttons::ButtonAction::VolumeUp | buttons::ButtonAction::VolumeDown => {
                 if app.store.with(|s| s.standalone_no_alice) || !speakervol::is_alice_available() {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
-                    let next = speakervol::step_volume(delta);
+                    let next = speakervol::step_volume_button(delta);
                     app.engine.volume_button_feedback(next);
                 }
             }

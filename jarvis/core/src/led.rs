@@ -470,22 +470,22 @@ impl St {
     }
 
     fn sync_active_marker(&mut self) {
-        let next = if self.vol_flash.is_some() {
-            Some("volume")
+        let next: Option<String> = if let Some(flash) = self.vol_flash {
+            Some(format!("volume {}", flash.to.round() as i64))
         } else if self.mode != Mode::Off {
-            Some(self.mode.name())
+            Some(self.mode.name().to_string())
         } else {
             None
         };
-        if self.active_marker.as_deref() == next {
+        if self.active_marker == next {
             return;
         }
         let prev_listening = self.active_marker.as_deref() == Some("listening");
-        let next_listening = next == Some("listening");
+        let next_listening = next.as_deref() == Some("listening");
         match next {
             Some(name) if !name.is_empty() => {
-                let _ = std::fs::write(JARVIS_LED_MARKER, name);
-                self.active_marker = Some(name.to_string());
+                let _ = std::fs::write(JARVIS_LED_MARKER, &name);
+                self.active_marker = Some(name);
             }
             _ => {
                 let _ = std::fs::remove_file(JARVIS_LED_MARKER);
@@ -1353,6 +1353,7 @@ mod tests {
             state.vol_flash = Some(VolumeFlash::new(7, None, Instant::now() - VOLUME_TRANSITION));
             state.frame();
             assert_ne!(read_int(&plain_led.join("brightness")), 12);
+            assert_eq!(state.active_marker.as_deref(), Some("volume 7"));
             state.vol_flash = Some(VolumeFlash::new(7, None, Instant::now() - VOLUME_END));
             state.frame();
             assert_eq!(read_int(&plain_led.join("brightness")), 12);

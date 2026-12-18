@@ -57,7 +57,7 @@
         <div class="stack">
           <div class={styles.sliderHdr}>
             <span>Музыка / AirPlay</span>
-            <strong>{musicVol}%</strong>
+            <strong>{Math.round(musicVol / 10)} / 10 ({musicVol}%)</strong>
           </div>
           <input
             type="range"
@@ -78,11 +78,11 @@
             onpointercancel={() => { musicDraft = null; setBusyInput(false); }}
           />
           <div class={styles.chips}>
-            {#each [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] as pct}
+            {#each [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100] as pct}
               <button
                 type="button"
                 class={styles.chipBtn}
-                aria-pressed={Math.round(musicVol / 10) * 10 === pct && musicVol > 0}
+                aria-pressed={Math.round(musicVol / 10) * 10 === pct}
                 disabled={busy}
                 onclick={() => void runAction({ action: "volume", stream: "music", value: pct })}
               >{pct / 10}</button>

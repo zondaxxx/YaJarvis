@@ -23,6 +23,15 @@ const KEY_ACTION: u16 = 582;
 const RESET_PRESSES: usize = 8;
 const WIFI_SETUP_PRESSES: usize = 5;
 const WIFI_SETUP_WINDOW: Duration = Duration::from_secs(3);
+const VOL_REPEAT_INTERVAL: Duration = Duration::from_millis(180);
+
+pub(crate) fn is_rotary_device_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("rotary-volume")
+}
+
+pub(crate) fn is_remote_device_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("remote")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonAction {
@@ -41,6 +50,7 @@ pub struct ButtonResolver {
     hold_down: Option<(u16, Instant)>,
     pair_fired: bool,
     mute_taps: VecDeque<Instant>,
+    last_vol_repeat: Option<Instant>,
 }
 
 impl ButtonResolver {
@@ -51,6 +61,7 @@ impl ButtonResolver {
                 match code {
                     KEY_VOLUME_UP => {
                         self.mute_taps.clear();
+                        self.last_vol_repeat = Some(now);
                         out.push(ButtonAction::VolumeUp);
                         if self.seq.press(code, now) {
                             out.push(ButtonAction::PasswordReset);
@@ -58,6 +69,7 @@ impl ButtonResolver {
                     }
                     KEY_VOLUME_DOWN => {
                         self.mute_taps.clear();
+                        self.last_vol_repeat = Some(now);
                         out.push(ButtonAction::VolumeDown);
                         if self.seq.press(code, now) {
                             out.push(ButtonAction::PasswordReset);
@@ -80,7 +92,16 @@ impl ButtonResolver {
                 }
             }
             2 => {
-                if !self.pair_fired
+                if matches!(code, KEY_VOLUME_UP | KEY_VOLUME_DOWN) {
+                    if self.last_vol_repeat.is_none_or(|t| now.saturating_duration_since(t) >= VOL_REPEAT_INTERVAL) {
+                        self.last_vol_repeat = Some(now);
+                        out.push(if code == KEY_VOLUME_UP {
+                            ButtonAction::VolumeUp
+                        } else {
+                            ButtonAction::VolumeDown
+                        });
+                    }
+                } else if !self.pair_fired
                     && let Some((held, t0)) = self.hold_down
                     && held == code
                     && now.duration_since(t0) >= Duration::from_secs(2)
@@ -91,7 +112,9 @@ impl ButtonResolver {
                 }
             }
             0 => {
-                if matches!(code, KEY_MUTE | KEY_MICMUTE | KEY_ACTION)
+                if matches!(code, KEY_VOLUME_UP | KEY_VOLUME_DOWN) {
+                    self.last_vol_repeat = None;
+                } else if matches!(code, KEY_MUTE | KEY_MICMUTE | KEY_ACTION)
                     && let Some((held, t0)) = self.hold_down.take()
                     && held == code
                     && !self.pair_fired
@@ -177,7 +200,7 @@ pub fn watch_actions(on_action: impl Fn(ButtonAction) + Send + 'static) {
 }
 
 #[cfg(target_os = "linux")]
-fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction) + Send + 'static>) {
+fn watch_inner(initial_devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction) + Send + 'static>) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -185,56 +208,101 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
     const fn eviocgbit_key(len: usize) -> u32 {
         (2 << 30) | ((len as u32) << 16) | ((b'E' as u32) << 8) | 0x21
     }
+    const fn eviocgname(len: usize) -> u32 {
+        (2 << 30) | ((len as u32) << 16) | ((b'E' as u32) << 8) | 0x06
+    }
+    const EVIOCGRAB: u32 = 0x4004_4590;
+
     fn has_bit(bits: &[u8], code: u16) -> bool {
         let i = code as usize / 8;
         i < bits.len() && (bits[i] & (1 << (code as usize % 8))) != 0
     }
 
-    let mut fds: Vec<OwnedFd> = Vec::new();
-    let req = eviocgbit_key(96);
-    for d in devs {
-        let Ok(cpath) = CString::new(d.as_os_str().as_bytes()) else { continue };
+    struct OpenDev {
+        path: std::path::PathBuf,
+        fd: OwnedFd,
+        is_remote: bool,
+    }
+
+    fn try_open_dev(d: std::path::PathBuf) -> Option<OpenDev> {
+        let cpath = CString::new(d.as_os_str().as_bytes()).ok()?;
         let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if fd < 0 {
-            continue;
+            return None;
         }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut bits = [0u8; 96];
-        let rc = unsafe { libc::ioctl(owned.as_raw_fd(), req as _, bits.as_mut_ptr()) };
-        if rc < 0
-            || has_bit(&bits, KEY_VOLUME_DOWN)
-            || has_bit(&bits, KEY_VOLUME_UP)
-            || has_bit(&bits, KEY_MUTE)
-            || has_bit(&bits, KEY_MICMUTE)
-            || has_bit(&bits, KEY_PLAYPAUSE)
-            || has_bit(&bits, KEY_ACTION)
+        let rc = unsafe { libc::ioctl(owned.as_raw_fd(), eviocgbit_key(bits.len()) as _, bits.as_mut_ptr()) };
+        if rc >= 0
+            && !has_bit(&bits, KEY_VOLUME_DOWN)
+            && !has_bit(&bits, KEY_VOLUME_UP)
+            && !has_bit(&bits, KEY_MUTE)
+            && !has_bit(&bits, KEY_MICMUTE)
+            && !has_bit(&bits, KEY_PLAYPAUSE)
+            && !has_bit(&bits, KEY_ACTION)
         {
-            fds.push(owned);
+            return None;
         }
+        let mut name_buf = [0u8; 128];
+        let nrc = unsafe { libc::ioctl(owned.as_raw_fd(), eviocgname(name_buf.len()) as _, name_buf.as_mut_ptr()) };
+        let dev_name = if nrc >= 0 {
+            let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+            String::from_utf8_lossy(&name_buf[..end]).into_owned()
+        } else {
+            String::new()
+        };
+        let is_rotary = is_rotary_device_name(&dev_name);
+        let is_remote = is_remote_device_name(&dev_name);
+        if is_rotary {
+            let grab = unsafe { libc::ioctl(owned.as_raw_fd(), EVIOCGRAB as _, 1 as libc::c_int) };
+            if grab == 0 {
+                log::info!("кнопки: захвачена крутилка громкости {} ({dev_name})", d.display());
+            } else {
+                log::warn!("кнопки: не удалось захватить {} ({dev_name}): {}", d.display(), std::io::Error::last_os_error());
+            }
+        } else if is_remote {
+            log::info!("кнопки: подключен пульт {} ({dev_name})", d.display());
+        }
+        Some(OpenDev { path: d, fd: owned, is_remote })
     }
-    if fds.is_empty() {
-        return;
-    }
+
+    let mut devs: Vec<OpenDev> = initial_devs.into_iter().filter_map(try_open_dev).collect();
     std::thread::Builder::new()
         .name("buttons".into())
         .stack_size(128 * 1024)
         .spawn(move || {
             let size = 2 * std::mem::size_of::<std::ffi::c_long>() + 8;
             let mut buf = vec![0u8; size * 16];
-            let mut pfds: Vec<libc::pollfd> = fds
-                .iter()
-                .map(|f| libc::pollfd {
-                    fd: f.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                })
-                .collect();
             let mut resolver = ButtonResolver::default();
-            while !pfds.is_empty() {
-                for p in &mut pfds {
-                    p.revents = 0;
+            let mut last_scan = Instant::now();
+            loop {
+                if devs.is_empty() || last_scan.elapsed() >= Duration::from_secs(2) {
+                    last_scan = Instant::now();
+                    if let Ok(rd) = std::fs::read_dir("/dev/input") {
+                        for ent in rd.flatten() {
+                            let p = ent.path();
+                            if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))
+                                && !devs.iter().any(|od| od.path == p)
+                                && let Some(od) = try_open_dev(p)
+                            {
+                                devs.push(od);
+                            }
+                        }
+                    }
                 }
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) };
+                if devs.is_empty() {
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                let mut pfds: Vec<libc::pollfd> = devs
+                    .iter()
+                    .map(|od| libc::pollfd {
+                        fd: od.fd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    })
+                    .collect();
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 2000) };
                 if rc < 0 {
                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                         continue;
@@ -250,6 +318,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                         remove.push(i);
                         continue;
                     }
+                    let is_remote = devs[i].is_remote;
                     loop {
                         let n = unsafe { libc::read(p.fd, buf.as_mut_ptr().cast(), buf.len()) };
                         if n < 0 {
@@ -269,10 +338,12 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                             let ev = &ev[size - 8..];
                             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
                             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
-                            if typ == 1
-                                && matches!(val, 0 | 1 | 2)
-                                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION)
-                            {
+                            let want = if is_remote {
+                                matches!(code, KEY_VOLUME_DOWN | KEY_VOLUME_UP)
+                            } else {
+                                matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION)
+                            };
+                            if typ == 1 && matches!(val, 0 | 1 | 2) && want {
                                 for act in resolver.handle(code, val, Instant::now()) {
                                     on_action(act);
                                 }
@@ -281,8 +352,8 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                     }
                 }
                 for i in remove.into_iter().rev() {
-                    pfds.remove(i);
-                    fds.remove(i);
+                    let removed = devs.remove(i);
+                    log::info!("кнопки: устройство отключено {}", removed.path.display());
                 }
             }
         })
@@ -429,5 +500,27 @@ mod tests {
         assert_eq!(r.handle(KEY_MUTE, 2, at(5100)), vec![ButtonAction::BluetoothPair]);
         assert_eq!(r.handle(KEY_MUTE, 0, at(5200)), vec![]);
         assert_eq!(tap(&mut r, KEY_MUTE, 5400), vec![ButtonAction::MuteToggle]);
+    }
+
+    #[test]
+    fn classifies_rotary_and_remote_device_names() {
+        assert!(is_rotary_device_name("rotary-volume"));
+        assert!(!is_rotary_device_name("Yandex Remote"));
+        assert!(is_remote_device_name("Yandex Remote"));
+        assert!(!is_remote_device_name("gpio_keypad"));
+        assert!(!is_remote_device_name("rotary-volume"));
+    }
+
+    #[test]
+    fn remote_volume_hold_repeat_is_throttled() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut r = ButtonResolver::default();
+        assert_eq!(r.handle(KEY_VOLUME_UP, 1, at(0)), vec![ButtonAction::VolumeUp]);
+        assert_eq!(r.handle(KEY_VOLUME_UP, 2, at(80)), vec![]);
+        assert_eq!(r.handle(KEY_VOLUME_UP, 2, at(179)), vec![]);
+        assert_eq!(r.handle(KEY_VOLUME_UP, 2, at(185)), vec![ButtonAction::VolumeUp]);
+        assert_eq!(r.handle(KEY_VOLUME_UP, 0, at(220)), vec![]);
+        assert_eq!(r.handle(KEY_VOLUME_DOWN, 1, at(250)), vec![ButtonAction::VolumeDown]);
     }
 }

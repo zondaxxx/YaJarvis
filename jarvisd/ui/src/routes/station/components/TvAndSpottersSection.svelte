@@ -22,6 +22,8 @@
   let svc = $derived(data?.services || {});
   let al = $derived(data?.alice || {});
   let hk = $derived(data?.homekit || {});
+  let musicVol = $derived(typeof data?.audio?.music_vol === "number" && data.audio.music_vol >= 0 ? data.audio.music_vol : 0);
+  let volLvl = $derived(Math.min(10, Math.max(0, Math.round(musicVol / 10))));
 
   let isProjHome = $derived(String(tv.home_activity || "").includes("com.petrobot.hume"));
   let ytReady = $derived(Boolean(tv.youtube_tv_installed || tv.youtube_installed));
@@ -187,6 +189,18 @@
             <button type="button" class="btn sm" disabled={busy} onclick={() => sendKey("mute")}>Без звука</button>
             <button type="button" class="btn sm" disabled={busy} onclick={() => sendKey("vol_up")}>Громк. +</button>
             <button type="button" class="btn sm" disabled={busy} onclick={() => sendKey("play_pause")}>⏯ Пауза</button>
+          </div>
+          <div class={styles.chips}>
+            <span class="meta">Уровень ({volLvl}/10):</span>
+            {#each [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as lvl}
+              <button
+                type="button"
+                class={styles.chipBtn}
+                aria-pressed={volLvl === lvl}
+                disabled={busy}
+                onclick={() => void runAction({ action: "volume", stream: "music", value: lvl * 10 })}
+              >{lvl}</button>
+            {/each}
           </div>
         </div>
       </div>

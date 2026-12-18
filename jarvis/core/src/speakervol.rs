@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        LazyLock, Mutex, OnceLock,
+        Condvar, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
@@ -64,6 +64,22 @@ pub fn master_level_from_pct(pct: i64) -> f64 {
         .min_by_key(|&(_, p)| (p - pct).abs())
         .map(|(i, _)| i as f64)
         .unwrap_or(4.0)
+}
+
+pub(crate) fn android_pct_for_level(lvl: i64) -> i64 {
+    lvl.clamp(0, 10) * 10
+}
+
+pub(crate) fn android_level_from_pct(pct: i64) -> i64 {
+    ((pct.clamp(0, 100) + 5) / 10).clamp(0, 10)
+}
+
+fn level_from_pct_platform(pct: i64) -> f64 {
+    if has_android_media() {
+        android_level_from_pct(pct) as f64
+    } else {
+        master_level_from_pct(pct)
+    }
 }
 
 #[derive(Default)]
@@ -247,6 +263,78 @@ pub fn step_volume(dir: i64) -> i64 {
     next
 }
 
+#[derive(Default)]
+struct ButtonStepState {
+    level: Option<i64>,
+    pending: Option<i64>,
+    last_step: Option<Instant>,
+    worker_started: bool,
+}
+
+static BUTTON_STEP: LazyLock<(Mutex<ButtonStepState>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(ButtonStepState::default()), Condvar::new()));
+
+/// Неблокирующий шаг громкости с крутилки или кнопок пульта с объединением быстрых шагов (Android 0..10).
+pub fn step_volume_button(dir: i64) -> i64 {
+    if !has_android_media() {
+        return step_volume(dir);
+    }
+    let now = Instant::now();
+    let base = {
+        let st = BUTTON_STEP.0.lock().unwrap();
+        if let (Some(lvl), Some(at)) = (st.level, st.last_step)
+            && now.duration_since(at) < Duration::from_millis(1500)
+        {
+            lvl
+        } else {
+            drop(st);
+            speaker_volume().unwrap_or(5)
+        }
+    };
+    let next = (base + dir).clamp(0, 10);
+    remember_live_level(next);
+    save_volume(next);
+
+    let (mu, cv) = &*BUTTON_STEP;
+    let mut st = mu.lock().unwrap();
+    st.level = Some(next);
+    st.pending = Some(next);
+    st.last_step = Some(now);
+    if !st.worker_started {
+        st.worker_started = true;
+        std::thread::Builder::new()
+            .name("btn-vol".into())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let (mu, cv) = &*BUTTON_STEP;
+                loop {
+                    let mut st = mu.lock().unwrap();
+                    while st.pending.is_none() {
+                        st = cv.wait(st).unwrap();
+                    }
+                    drop(st);
+                    std::thread::sleep(Duration::from_millis(60));
+                    let target = {
+                        let mut st = mu.lock().unwrap();
+                        st.pending.take()
+                    };
+                    if let Some(lvl) = target {
+                        let _write = VOLUME_WRITE.lock().unwrap();
+                        let pct = android_pct_for_level(lvl);
+                        if let Err(e) = android_media_set(pct) {
+                            log::info!("громкость (крутилка/пульт): {e}");
+                        }
+                        crate::vqe_ctl::set_volume(lvl);
+                        log::info!("громкость колонки: {lvl}");
+                    }
+                }
+            })
+            .ok();
+    }
+    cv.notify_one();
+    next
+}
+
 pub fn update_live_volume(level_0_10: f64) {
     if level_0_10.is_finite() {
         *LIVE_VOL.lock().unwrap() = Some((level_0_10.clamp(0.0, 10.0), Instant::now()));
@@ -323,7 +411,7 @@ fn current_volume() -> Option<f64> {
         }
         return Some(v);
     }
-    pct.map(master_level_from_pct)
+    pct.map(level_from_pct_platform)
 }
 
 /// Журналы Алисы: «glagol … Changed volume to 0.7». Маленькие (ротация на ~110 КБ) — смотрим и предыдущий файл.
@@ -755,7 +843,7 @@ pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
                 if !is_alarm_vol_active() && !is_alice_available()
                     && let Some(pct) = master_percent()
                 {
-                    save_volume(master_level_from_pct(pct).round() as i64);
+                    save_volume(level_from_pct_platform(pct).round() as i64);
                 }
             });
         }
@@ -818,7 +906,11 @@ fn remember_live_level(lvl: i64) {
 
 fn set_direct_volume(lvl: i64) -> Result<(), String> {
     let lvl = lvl.clamp(0, 10);
-    let pct = direct_master_pct(lvl);
+    let pct = if has_android_media() {
+        android_pct_for_level(lvl)
+    } else {
+        direct_master_pct(lvl)
+    };
     amixer_set(&[&format!("{pct}%")])?;
     save_volume(lvl);
     remember_live_level(lvl);
@@ -1472,6 +1564,19 @@ pcm.dmix_spk {
         assert_eq!(parse_volume_command("выключи звук"), Some(VolumeAction::Mute(true)));
         assert_eq!(parse_volume_command("включи звук"), Some(VolumeAction::Mute(false)));
         assert_eq!(parse_volume_command("почему громкость такая?"), None);
+    }
+
+    #[test]
+    fn maps_android_volume_steps_linearly_0_to_10() {
+        for lvl in 0..=10 {
+            let pct = android_pct_for_level(lvl);
+            assert_eq!(pct, lvl * 10);
+            assert_eq!(android_level_from_pct(pct), lvl);
+        }
+        assert_eq!(android_level_from_pct(2), 0);
+        assert_eq!(android_level_from_pct(12), 1);
+        assert_eq!(android_level_from_pct(25), 3);
+        assert_eq!(android_level_from_pct(98), 10);
     }
 
     #[test]
