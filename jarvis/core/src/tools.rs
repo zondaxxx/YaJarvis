@@ -666,7 +666,7 @@ impl Tools {
             }
         });
         let station_line = if crate::web::station::is_available() {
-            "\nСтанция Макс подключена к ТВ (Apple TV/Hume, LAMPA, YouTube TV, Spotify) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Для фильмов («найди на лампа фильм …»), Spotify («включи мою волну в спотифай», «включи <трек> в спотифай»), ТВ-приложений, пульта, сценариев комнаты и подсветки/матрицы всегда вызывай station_control."
+            "\nСтанция Макс подключена к ТВ (Apple TV/Hume, LAMPA, YouTube TV, Spotify) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Музыку по умолчанию всегда включай в Spotify через station_control: конкретный трек/артист — spotify_play (короткий query 2-5 слов), музыка по настроению/занятию/жанру («музыка для секса», «для сна», «романтическая музыка») — spotify_playlist (короткий query 2-4 слова без запятых и описаний), «Моя волна»/DJ — spotify_dj; ytmusic_play вызывай ТОЛЬКО если явно попросили YouTube Music. Для фильмов («найди на лампа фильм …»), ТВ-приложений, пульта, сценариев комнаты и подсветки/матрицы тоже всегда вызывай station_control."
         } else {
             ""
         };
@@ -1863,6 +1863,10 @@ mod tests {
             json!({"action": "spotify", "op": "play_track", "text": "Моргенштерн Повод"})
         );
         assert_eq!(
+            build_station_payload(&json!({"action": "spotify_playlist", "query": "музыка для секса, чувственная музыка, плейлист без слов"})).unwrap(),
+            json!({"action": "spotify", "op": "play_playlist", "text": "музыка для секса"})
+        );
+        assert_eq!(
             build_station_payload(&json!({"action": "spotify_control", "op": "radio"})).unwrap(),
             json!({"action": "spotify", "op": "radio"})
         );
@@ -1913,12 +1917,21 @@ pub(crate) fn sanitize_spotify_query(raw: &str) -> String {
             s = s[byte_idx..].trim();
         }
     }
+    if s.chars().count() > 50
+        && let Some(sep_idx) = s.find([',', ';', '\n'])
+    {
+        let head = s[..sep_idx].trim();
+        if !head.is_empty() {
+            s = head;
+        }
+    }
     loop {
         let low = s.to_lowercase();
         let mut cut = None;
         for suf in [
             " пожалуйста",
             " в spotify", " на spotify", " через spotify", " spotify",
+            " в youtube music", " на youtube music", " youtube music", " ютуб мьюзик",
             " в спотифае", " в спотифай", " на спотифай", " спотифае", " спотифая", " спотифай",
             " в спотике", " в спотик", " на спотик", " спотике", " спотик",
         ] {
@@ -1955,6 +1968,13 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
                 return Err("Укажи трек или исполнителя для Spotify.".into());
             }
             Ok(json!({"action": "spotify", "op": "play_track", "text": q}))
+        }
+        "spotify_playlist" => {
+            let q = sanitize_spotify_query(&field("query"));
+            if q.is_empty() {
+                return Err("Укажи тему или название плейлиста для Spotify.".into());
+            }
+            Ok(json!({"action": "spotify", "op": "play_playlist", "text": q}))
         }
         "spotify_control" => {
             let op = field("op");
