@@ -688,6 +688,7 @@ impl St {
                 return;
             }
             self.vol_flash = None;
+            self.sync_active_marker();
             for c in &mut self.chans {
                 c.last = -1;
             }
@@ -1356,6 +1357,7 @@ mod tests {
             state.frame();
             assert_eq!(read_int(&plain_led.join("brightness")), 12);
             assert!(state.idle_overlay.is_none());
+            assert!(state.active_marker.is_none());
             assert_eq!(std::fs::read_to_string(trig_led.join("trigger")).unwrap(), "ledfb-logo");
             // sysfs shows the selected trigger in brackets, unlike this test file.
             std::fs::write(trig_led.join("trigger"), "none [ledfb-logo]").unwrap();

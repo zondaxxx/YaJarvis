@@ -652,10 +652,10 @@ fn android_external_media_playing() -> bool {
 }
 
 pub(crate) fn android_duck_target(cur: i64) -> Option<i64> {
-    if cur < 14 {
+    if cur <= 8 {
         return None;
     }
-    let ducked = (cur * 45 / 100).max(6);
+    let ducked = (cur * 30 / 100).max(8);
     (ducked < cur).then_some(ducked)
 }
 
@@ -1563,10 +1563,10 @@ mod voice_step_tests {
 
     #[test]
     fn computes_android_duck_target_safely() {
-        assert_eq!(android_duck_target(25), Some(11));
-        assert_eq!(android_duck_target(60), Some(27));
-        assert_eq!(android_duck_target(14), Some(6));
-        assert_eq!(android_duck_target(10), None);
+        assert_eq!(android_duck_target(50), Some(15));
+        assert_eq!(android_duck_target(25), Some(8));
+        assert_eq!(android_duck_target(60), Some(18));
+        assert_eq!(android_duck_target(8), None);
         assert_eq!(android_duck_target(0), None);
     }
 

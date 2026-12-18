@@ -1918,7 +1918,9 @@ impl Engine {
                     let spotify_on = std::path::Path::new("/data/local/tmp/spotify_tv.active").exists() || self.station_media_paused();
                     let video_on = std::path::Path::new("/data/local/tmp/video_tv.active").exists();
                     let payload = if video_on && !spotify_on && matches!(op, "pause" | "resume") {
-                        serde_json::json!({"action": "tv", "op": "remote_key", "key": "play_pause"})
+                        serde_json::json!({"action": "remote", "op": "key", "key": "play_pause"})
+                    } else if video_on && !spotify_on && matches!(op, "next" | "prev") {
+                        serde_json::json!({"action": "remote", "op": "key", "key": op})
                     } else {
                         let sop = match op {
                             "resume" => "play",

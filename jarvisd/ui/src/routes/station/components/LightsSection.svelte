@@ -54,6 +54,17 @@
     ["ambient", "Фоновый свет"],
   ];
 
+  const GIF_PRESETS = [
+    ["fire", "Огонь"],
+    ["matrix", "Матрица"],
+    ["cat", "Кот"],
+    ["space", "Космос"],
+    ["heart", "Сердце"],
+    ["eq", "Эквалайзер"],
+    ["eyes", "Киберглаза"],
+    ["wave", "Волна"],
+  ];
+
   const faceThumbs = import.meta.glob("./max-faces/*.png", { eager: true, import: "default", query: "?url" });
 
   let { data, busy, runAction, setBusyInput } = $props();
@@ -319,6 +330,18 @@
               disabled={busy}
               onclick={() => void runAction({ action: "matrix", op: "face_preview", face_mood: mId, duration: 4 })}
             >{mLbl}</button>
+          {/each}
+        </div>
+
+        <div class={styles.chips}>
+          <span class="meta">Галерея GIF:</span>
+          {#each GIF_PRESETS as [gId, gLbl] (gId)}
+            <button
+              type="button"
+              class={styles.chipBtn}
+              disabled={busy}
+              onclick={() => void runAction({ action: "matrix", op: "gif_preset", text: gId })}
+            >{gLbl}</button>
           {/each}
         </div>
 

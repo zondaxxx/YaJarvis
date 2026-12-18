@@ -1878,6 +1878,18 @@ mod tests {
             build_station_payload(&json!({"action": "ring_color", "color": "off"})).unwrap(),
             json!({"action": "led", "op": "off"})
         );
+        assert_eq!(
+            build_station_payload(&json!({"action": "tv_seek", "seconds": 45})).unwrap(),
+            json!({"action": "remote", "op": "seek", "value": 45})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "matrix", "ring_pattern": "comet"})).unwrap(),
+            json!({"action": "matrix", "op": "set", "ring_pattern": "comet"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "matrix", "gif_preset": "fire"})).unwrap(),
+            json!({"action": "matrix", "op": "gif_preset", "text": "fire"})
+        );
     }
 }
 
@@ -1955,6 +1967,13 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
             }
             Ok(json!({"action": "remote", "op": "text", "text": t}))
         }
+        "tv_seek" => {
+            let sec = a.get("seconds").and_then(Value::as_i64).unwrap_or(0);
+            if sec == 0 {
+                return Err("Укажи число секунд для перемотки.".into());
+            }
+            Ok(json!({"action": "remote", "op": "seek", "value": sec.clamp(-600, 600)}))
+        }
         "scene" => {
             let sc = field("scene");
             if !matches!(sc.as_str(), "cinema" | "sleep" | "morning" | "work" | "pomodoro" | "weather") {
@@ -1963,6 +1982,10 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
             Ok(json!({"action": "scene", "op": sc}))
         }
         "matrix" => {
+            let preset = field("gif_preset");
+            if !preset.is_empty() {
+                return Ok(json!({"action": "matrix", "op": "gif_preset", "text": preset}));
+            }
             let mode = field("mode");
             if mode == "off" {
                 return Ok(json!({"action": "matrix", "op": "stop"}));
@@ -1973,7 +1996,7 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
             if !mode.is_empty() {
                 m.insert("mode".into(), json!(mode));
             }
-            for k in ["text", "icon", "viz_style", "ring_theme", "face_skin"] {
+            for k in ["text", "icon", "viz_style", "ring_theme", "ring_pattern", "face_skin"] {
                 let v = field(k);
                 if !v.is_empty() {
                     m.insert(k.into(), json!(v));

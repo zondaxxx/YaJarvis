@@ -500,7 +500,7 @@
   "parameters": {
    "properties": {
     "action": {
-     "description": "Что сделать: lampa_movie (фильм/сериал в LAMPA, нужен query), spotify_dj (Моя волна Spotify), spotify_play (трек в Spotify, нужен query), spotify_control (op: play|pause|play_pause|next|prev|like), youtube_tv (видео в YouTube TV, нужен query), ytmusic_play (трек в локальном YouTube Music, нужен query), ytmusic_control (op: stop|next|prev), open_app (app: apple_tv|lampa|youtube_tv|spotify|yandex|screensaver), remote_key (key: up|down|left|right|ok|back|home|menu|play_pause|vol_up|vol_down|mute), remote_text (text), scene (scene: cinema|sleep|morning|work|pomodoro|weather), matrix (mode: auto|face|viz|info|text|icon|stock|off + face_skin/jarvis_face/text/icon/brightness/viz_style/ring_viz/ring_theme), ring_color (color: #RRGGBB или off, либо pattern), alert (text + sound: chime|tts|none)",
+     "description": "Что сделать: lampa_movie (фильм/сериал в LAMPA, нужен query), spotify_dj (Моя волна Spotify), spotify_play (трек в Spotify, нужен query), spotify_control (op: play|pause|play_pause|next|prev|like), youtube_tv (видео в YouTube TV, нужен query), ytmusic_play (трек в локальном YouTube Music, нужен query), ytmusic_control (op: stop|next|prev), open_app (app: apple_tv|lampa|youtube_tv|spotify|yandex|screensaver), remote_key (key: up|down|left|right|ok|back|home|menu|play_pause|vol_up|vol_down|mute|sleep|wake|seek_fwd|seek_back), remote_text (text), tv_seek (seconds: +вперёд/-назад), scene (scene: cinema|sleep|morning|work|pomodoro|weather), matrix (mode: auto|face|gif|viz|info|text|icon|stock|off + gif_preset/face_skin/jarvis_face/text/icon/brightness/viz_style/ring_viz/ring_theme/ring_pattern), ring_color (color: #RRGGBB или off, либо pattern), alert (text + sound: chime|tts|none)",
      "enum": [
       "lampa_movie",
       "spotify_dj",
@@ -512,6 +512,7 @@
       "open_app",
       "remote_key",
       "remote_text",
+      "tv_seek",
       "scene",
       "matrix",
       "ring_color",
@@ -532,8 +533,12 @@
      "type": "string"
     },
     "key": {
-     "description": "Кнопка пульта для remote_key: up, down, left, right, ok, back, home, menu, play_pause, vol_up, vol_down, mute",
+     "description": "Кнопка пульта для remote_key: up, down, left, right, ok, back, home, menu, play_pause, vol_up, vol_down, mute, sleep, wake, seek_fwd, seek_back",
      "type": "string"
+    },
+    "seconds": {
+     "description": "Число секунд для tv_seek: положительное — вперёд, отрицательное — назад (от -600 до 600)",
+     "type": "integer"
     },
     "text": {
      "description": "Текст для remote_text, matrix или alert",
@@ -544,7 +549,11 @@
      "type": "string"
     },
     "mode": {
-     "description": "Режим LED-матрицы для matrix: auto, face, viz, info, text, icon, stock, off",
+     "description": "Режим LED-матрицы для matrix: auto, face, gif, viz, info, text, icon, stock, off",
+     "type": "string"
+    },
+    "gif_preset": {
+     "description": "Встроенный пресет GIF-анимации для матрицы: fire, matrix, cat, space, heart, eq, eyes, wave",
      "type": "string"
     },
     "face_skin": {
@@ -573,6 +582,10 @@
     },
     "ring_theme": {
      "description": "Тема кольца: cyan_pink, fire, neon, rainbow, ocean, mono",
+     "type": "string"
+    },
+    "ring_pattern": {
+     "description": "Эффект светомузыки кольца: spectrum, pulse, comet, dual_wave, ambient",
      "type": "string"
     },
     "color": {

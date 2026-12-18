@@ -42,10 +42,15 @@ re!(STATION_DJ_RE, r"(?:мо[юяей]\s+волн[ауе]?|дидже[яй]|dj\b
 re!(STATION_SPOTIFY_NAME, r"(?:^|\s)(?:spotify|спотиф[а-я]*|спотик[а-я]*)(?:\s|$)");
 re!(STATION_SPOTIFY_TRACK_AFTER, r"^(?:включи|поставь|запусти|найди|вруби|поищи)\s+(.+?)\s+(?:в|на|через)\s+(?:spotify|спотиф[а-я]*|спотик[а-я]*)(?:\s+пожалуйста)?$");
 re!(STATION_SPOTIFY_TRACK_BEFORE, r"^(?:включи|поставь|запусти|найди|вруби|поищи)\s+(?:(?:в|на|через)\s+)?(?:spotify|спотиф[а-я]*|спотик[а-я]*)\s+(.+?)(?:\s+пожалуйста)?$");
-re!(STATION_YT_TV_AFTER, r"^(?:найди|включи|поставь|поищи|открой|запусти)\s+(.+?)\s+(?:на|в|через)\s+(?:youtube\s+tv|ютуб\s+тв)(?:\s+пожалуйста)?$");
-re!(STATION_YT_TV_BEFORE, r"^(?:найди|включи|поставь|поищи|открой|запусти)\s+(?:(?:на|в|через)\s+)?(?:youtube\s+tv|ютуб\s+тв)\s+(.+?)(?:\s+пожалуйста)?$");
+re!(STATION_YT_TV_AFTER, r"^(?:найди|включи|поставь|поищи|открой|запусти|покажи)\s+(.+?)\s+(?:на|в|через)\s+(?:youtube\s+tv|ютуб\s+тв)(?:\s+пожалуйста)?$");
+re!(STATION_YT_TV_BEFORE, r"^(?:найди|включи|поставь|поищи|открой|запусти|покажи)\s+(?:(?:на|в|через)\s+)?(?:youtube\s+tv|ютуб\s+тв)\s+(.+?)(?:\s+пожалуйста)?$");
+re!(STATION_YT_PLAIN_AFTER, r"^(?:найди|включи|поставь|поищи|открой|запусти|покажи)\s+(.+?)\s+(?:на|в|через)\s+(?:youtube|ютуб[еа]?|ютьюб[еа]?)(?:\s+пожалуйста)?$");
+re!(STATION_YT_PLAIN_BEFORE, r"^(?:найди|включи|поставь|поищи|открой|запусти|покажи)\s+(?:(?:на|в|через)\s+)?(?:youtube|ютуб[еа]?|ютьюб[еа]?)\s+(.+?)(?:\s+пожалуйста)?$");
+re!(STATION_MOVIE_RE, r"^(?:найди|включи|поставь|поищи|открой|запусти|покажи)\s+(?:мне\s+)?(?:фильм|кино|сериал|мультик|мультфильм)\s+(.+?)(?:\s+пожалуйста)?$");
+re!(STATION_MOVIE_BARE_RE, r"^(?:найди|включи|поставь|поищи|открой|запусти|покажи)\s+(?:мне\s+)?(?:фильм|кино|сериал|мультик|мультфильм)(?:\s|$)");
 re!(STATION_LAMPA_STRIP_PRE, r"^(?:(?:найди|включи|поставь|поищи|открой|запусти|покажи)\s+)*(?:(?:на|в|во|через)\s+)?(?:ламп[аеу]?\s+)?(?:(?:фильм|кино|сериал|мультфильм|мультик)[а-я]*\s+)?(?:(?:на|в|во|через)\s+ламп[аеу]?\s+)?");
 re!(STATION_LAMPA_STRIP_SUF, r"(?:\s+(?:(?:на|в|во|через)\s+)?ламп[аеу]?)?(?:\s+пожалуйста)?$");
+re!(STATION_SEEK_RE, r"^(?:перемотай|промотай|мотни)(?:\s|$)");
 re!(ALICE_SCHEDULE, r"^(?:(?:разбуди|напомни|засеки)(?:\s|$)|(?:(?:поставь|заведи|запусти|включи|установи|создай)\s+)?(?:будильник|таймер|напоминание)(?:\s|$))");
 re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток)$");
 
@@ -62,7 +67,60 @@ pub fn youtube_request(text: &str) -> bool {
 /// и не должен перехватываться быстрым путём умного дома («лампа») или штатной Алисы.
 pub fn station_intent(text: &str) -> bool {
     let n = norm_text(text);
-    STATION_SPOTIFY.is_match(&n) || STATION_LAMPA.is_match(&n) || STATION_TV_LED.is_match(&n)
+    let stripped = strip_lead(&n);
+    STATION_SPOTIFY.is_match(&n)
+        || STATION_LAMPA.is_match(&n)
+        || STATION_TV_LED.is_match(&n)
+        || STATION_MOVIE_BARE_RE.is_match(&stripped)
+}
+
+fn parse_ru_small_num(tok: &str) -> Option<i64> {
+    if let Ok(v) = tok.parse::<i64>() {
+        return (v > 0).then_some(v);
+    }
+    match tok {
+        "одну" | "один" | "одной" => Some(1),
+        "две" | "два" | "пару" => Some(2),
+        "три" => Some(3),
+        "четыре" => Some(4),
+        "пять" => Some(5),
+        "десять" => Some(10),
+        "пятнадцать" => Some(15),
+        "двадцать" => Some(20),
+        "тридцать" => Some(30),
+        "сорок" => Some(40),
+        "сорок пять" => Some(45),
+        "шестьдесят" => Some(60),
+        _ => None,
+    }
+}
+
+/// Разбор голосовой перемотки ТВ («перемотай вперед на 30 секунд», «мотни назад на минуту»).
+pub fn parse_tv_seek_seconds(norm: &str) -> Option<i64> {
+    if !STATION_SEEK_RE.is_match(norm) {
+        return None;
+    }
+    let back = norm.contains("назад") || norm.contains("обратно");
+    let mult: i64 = if back { -1 } else { 1 };
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.contains(&"полминуты") || words.contains(&"полминуту") {
+        return Some(mult * 30);
+    }
+    let is_min = words.iter().any(|w| w.starts_with("минут"));
+    let unit: i64 = if is_min { 60 } else { 1 };
+    let mut amount: Option<i64> = None;
+    for w in &words {
+        if let Some(v) = parse_ru_small_num(w) {
+            amount = Some(v);
+            break;
+        }
+    }
+    let secs = match (amount, is_min) {
+        (Some(n), _) => n.saturating_mul(unit),
+        (None, true) => 60,
+        (None, false) => 30,
+    };
+    Some(mult * secs.clamp(5, 600))
 }
 
 /// Быстрый локальный разбор команд Станции Макс (Spotify, LAMPA, YouTube TV, Apple TV)
@@ -145,7 +203,7 @@ pub fn parse_station_fast_with(
         && matches!(bare, "пауза" | "на паузу" | "поставь на паузу" | "поставь паузу")
     {
         return Some((
-            serde_json::json!({"action": "tv", "op": "remote_key", "key": "play_pause"}),
+            serde_json::json!({"action": "remote", "op": "key", "key": "play_pause"}),
             "ТВ пауза",
         ));
     }
@@ -172,7 +230,7 @@ pub fn parse_station_fast_with(
         && matches!(bare, "продолжи" | "сними с паузы" | "убери паузу" | "играй")
     {
         return Some((
-            serde_json::json!({"action": "tv", "op": "remote_key", "key": "play_pause"}),
+            serde_json::json!({"action": "remote", "op": "key", "key": "play_pause"}),
             "ТВ продолжить",
         ));
     }
@@ -221,6 +279,40 @@ pub fn parse_station_fast_with(
         return Some((serde_json::json!({"action": "spotify", "op": "like"}), "Spotify лайк"));
     }
 
+    if let Some(secs) = parse_tv_seek_seconds(bare)
+        && (video_active
+            || bare.contains("фильм")
+            || bare.contains("видео")
+            || bare.contains("сериал")
+            || bare.contains("ютуб")
+            || bare.contains("ламп")
+            || bare.contains("тв"))
+    {
+        return Some((serde_json::json!({"action": "remote", "op": "seek", "value": secs}), "ТВ перемотка"));
+    }
+
+    if matches!(
+        bare,
+        "усыпи телевизор" | "выключи экран тв" | "погаси экран тв" | "выключи экран телевизора"
+    ) {
+        return Some((serde_json::json!({"action": "remote", "op": "key", "key": "sleep"}), "ТВ сон"));
+    }
+    if matches!(
+        bare,
+        "разбуди телевизор" | "включи экран тв" | "разбуди экран тв" | "включи экран телевизора"
+    ) {
+        return Some((serde_json::json!({"action": "remote", "op": "key", "key": "wake"}), "ТВ пробуждение"));
+    }
+
+    if video_active {
+        if bare == "вернись назад" {
+            return Some((serde_json::json!({"action": "remote", "op": "key", "key": "back"}), "ТВ назад"));
+        }
+        if matches!(bare, "на главный экран" | "выйди на главный экран") {
+            return Some((serde_json::json!({"action": "remote", "op": "key", "key": "home"}), "ТВ домой"));
+        }
+    }
+
     if n.contains("apple tv") || n.contains("эпл тв") || n.split_whitespace().any(|w| w == "hume") {
         if matches!(n.split_whitespace().next(), Some("открой" | "запусти" | "включи" | "домой" | "выйди")) {
             return Some((serde_json::json!({"action": "tv", "op": "launch_home"}), "Apple TV"));
@@ -239,10 +331,43 @@ pub fn parse_station_fast_with(
             ));
         }
     }
+    if !n.contains("youtube music")
+        && !n.contains("ютуб мьюзик")
+        && !n.contains("трек")
+        && !n.contains("песн")
+        && !n.contains("музык")
+        && let Some(cap) = STATION_YT_PLAIN_AFTER
+            .captures(&n)
+            .or_else(|| STATION_YT_PLAIN_BEFORE.captures(&n))
+    {
+        let raw_q = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let cleaned = raw_q
+            .strip_prefix("видео ")
+            .or_else(|| raw_q.strip_prefix("ролик "))
+            .or_else(|| raw_q.strip_prefix("клип "))
+            .unwrap_or(raw_q)
+            .trim();
+        if !cleaned.is_empty()
+            && !matches!(cleaned, "видео" | "ролик" | "клип" | "что-нибудь" | "что нибудь")
+            && (video_active
+                || matches!(n.split_whitespace().next(), Some("найди" | "покажи" | "поищи" | "открой"))
+                || n.contains("видео")
+                || n.contains("ролик")
+                || n.contains("клип")
+                || n.contains("трейлер")
+                || n.contains("обзор"))
+        {
+            return Some((
+                serde_json::json!({"action": "tv", "op": "youtube_tv_play", "text": cleaned}),
+                "YouTube TV",
+            ));
+        }
+    }
     if matches!(
         n.as_str(),
         "открой youtube tv" | "запусти youtube tv" | "включи youtube tv"
             | "открой ютуб тв" | "запусти ютуб тв" | "включи ютуб тв"
+            | "открой ютуб" | "запусти ютуб" | "открой youtube"
     ) {
         return Some((serde_json::json!({"action": "tv", "op": "launch_youtube_tv"}), "YouTube TV"));
     }
@@ -258,6 +383,15 @@ pub fn parse_station_fast_with(
         let q = STATION_LAMPA_STRIP_SUF.replace(s.trim(), "");
         let q = q.trim();
         if !q.is_empty() && !matches!(q, "фильм" | "кино" | "сериал" | "мультфильм" | "мультик" | "лампа" | "лампу" | "лампе") {
+            return Some((
+                serde_json::json!({"action": "tv", "op": "movie_search", "text": q}),
+                "LAMPA",
+            ));
+        }
+    }
+    if let Some(cap) = STATION_MOVIE_RE.captures(&n) {
+        let q = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        if !q.is_empty() && !matches!(q, "какой-нибудь" | "что-нибудь") {
             return Some((
                 serde_json::json!({"action": "tv", "op": "movie_search", "text": q}),
                 "LAMPA",
@@ -878,7 +1012,37 @@ mod tests {
         );
         assert_eq!(
             parse_station_fast_with("пауза", false, true),
-            Some((serde_json::json!({"action": "tv", "op": "remote_key", "key": "play_pause"}), "ТВ пауза"))
+            Some((serde_json::json!({"action": "remote", "op": "key", "key": "play_pause"}), "ТВ пауза"))
+        );
+        assert_eq!(
+            parse_station_fast_with("продолжи", false, true),
+            Some((serde_json::json!({"action": "remote", "op": "key", "key": "play_pause"}), "ТВ продолжить"))
+        );
+        assert_eq!(
+            parse_station_fast_with("перемотай вперед на 30 секунд", false, true),
+            Some((serde_json::json!({"action": "remote", "op": "seek", "value": 30}), "ТВ перемотка"))
+        );
+        assert_eq!(
+            parse_station_fast_with("мотни назад на минуту", false, true),
+            Some((serde_json::json!({"action": "remote", "op": "seek", "value": -60}), "ТВ перемотка"))
+        );
+        assert!(parse_station_fast_with("перемотай вперед", false, false).is_none());
+        assert_eq!(
+            parse_station_fast("усыпи телевизор"),
+            Some((serde_json::json!({"action": "remote", "op": "key", "key": "sleep"}), "ТВ сон"))
+        );
+        assert_eq!(
+            parse_station_fast("разбуди телевизор"),
+            Some((serde_json::json!({"action": "remote", "op": "key", "key": "wake"}), "ТВ пробуждение"))
+        );
+        assert!(parse_station_fast("выключи телевизор").is_none());
+        assert_eq!(
+            parse_station_fast("включи фильм Интерстеллар"),
+            Some((serde_json::json!({"action": "tv", "op": "movie_search", "text": "интерстеллар"}), "LAMPA"))
+        );
+        assert_eq!(
+            parse_station_fast("найди трейлер гта 6 на ютубе"),
+            Some((serde_json::json!({"action": "tv", "op": "youtube_tv_play", "text": "трейлер гта 6"}), "YouTube TV"))
         );
     }
 }

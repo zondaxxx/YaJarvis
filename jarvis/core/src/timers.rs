@@ -51,6 +51,30 @@ pub const MIN_ALARM_VOLUME: u8 = 1;
 pub const MAX_ALARM_VOLUME: u8 = 10;
 pub const DEFAULT_ALARM_VOLUME: u8 = 10;
 pub const ALARM_VOICE_ONLY_REPLY: &str = "Этот будильник выключается только голосом.";
+const MATRIX_TIMER_STATE: &str = "/data/local/tmp/jarvis-timer.state";
+
+pub(crate) fn format_matrix_timer_state(items: &[Item], now_unix: i64) -> Option<String> {
+    items
+        .iter()
+        .filter(|i| i.enabled && i.kind == Kind::Timer && i.fire_at > now_unix)
+        .min_by_key(|i| i.fire_at)
+        .map(|i| format!("{} {}\n", i.fire_at, i.duration_s))
+}
+
+fn sync_matrix_timer_file(items: &[Item]) {
+    if !Path::new("/data/local/tmp").is_dir() {
+        return;
+    }
+    let now_u = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Some(line) = format_matrix_timer_state(items, now_u) {
+        let _ = write_atomic(Path::new(MATRIX_TIMER_STATE), line.as_bytes(), 0o644);
+    } else {
+        let _ = std::fs::remove_file(MATRIX_TIMER_STATE);
+    }
+}
 
 fn default_alarm_volume() -> u8 {
     DEFAULT_ALARM_VOLUME
@@ -146,6 +170,7 @@ impl Timers {
         for item in &mut items {
             item.volume = item.effective_volume();
         }
+        sync_matrix_timer_file(&items);
         Arc::new(Self {
             path,
             st: Mutex::new(State { items, ringing: None }),
@@ -164,6 +189,7 @@ impl Timers {
     }
 
     fn save_items(&self, items: &[Item]) {
+        sync_matrix_timer_file(items);
         if let Ok(bytes) = serde_json::to_vec_pretty(items) {
             if let Some(dir) = self.path.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -1320,5 +1346,19 @@ mod tests {
         assert_eq!(items[0].kind, Kind::Alarm);
         assert_eq!(items[0].fire_at, now_u + 36_000);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn formats_matrix_timer_state_line() {
+        let now = 1_700_000_000i64;
+        let alarm = Item { kind: Kind::Alarm, fire_at: now + 30, duration_s: 0, enabled: true, ..Item::default() };
+        let expired = Item { kind: Kind::Timer, fire_at: now - 5, duration_s: 60, enabled: true, ..Item::default() };
+        let t_later = Item { kind: Kind::Timer, fire_at: now + 300, duration_s: 300, enabled: true, ..Item::default() };
+        let t_soon = Item { kind: Kind::Timer, fire_at: now + 45, duration_s: 120, enabled: true, ..Item::default() };
+        assert_eq!(format_matrix_timer_state(&[alarm.clone(), expired.clone()], now), None);
+        assert_eq!(
+            format_matrix_timer_state(&[alarm, expired, t_later, t_soon], now).as_deref(),
+            Some("1700000045 120\n")
+        );
     }
 }
