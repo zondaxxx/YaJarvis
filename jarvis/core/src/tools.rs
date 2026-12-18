@@ -1863,6 +1863,10 @@ mod tests {
             json!({"action": "spotify", "op": "play_track", "text": "Моргенштерн Повод"})
         );
         assert_eq!(
+            build_station_payload(&json!({"action": "spotify_control", "op": "radio"})).unwrap(),
+            json!({"action": "spotify", "op": "radio"})
+        );
+        assert_eq!(
             build_station_payload(&json!({"action": "open_app", "app": "apple_tv"})).unwrap(),
             json!({"action": "tv", "op": "launch_home"})
         );
@@ -1954,8 +1958,8 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
         }
         "spotify_control" => {
             let op = field("op");
-            if !matches!(op.as_str(), "play" | "pause" | "play_pause" | "next" | "prev" | "like") {
-                return Err("Укажи op: play, pause, play_pause, next, prev или like.".into());
+            if !matches!(op.as_str(), "play" | "pause" | "play_pause" | "next" | "prev" | "like" | "radio") {
+                return Err("Укажи op: play, pause, play_pause, next, prev, like или radio.".into());
             }
             Ok(json!({"action": "spotify", "op": op}))
         }
