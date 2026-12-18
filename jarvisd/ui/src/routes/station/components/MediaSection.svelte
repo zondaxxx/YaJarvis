@@ -3,6 +3,18 @@
 
   let { data, busy, runAction, setBusyInput } = $props();
 
+  const VOL_CURVE = [0, 2, 4, 7, 12, 18, 27, 38, 54, 74, 100];
+  function pctToVolLevel(pct) {
+    const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
+    let best = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < VOL_CURVE.length; i++) {
+      const diff = Math.abs(VOL_CURVE[i] - clamped);
+      if (diff < bestDiff) { bestDiff = diff; best = i; }
+    }
+    return best;
+  }
+
   let ytQuery = $state("");
   let spQuery = $state("");
   let musicDraft = $state(null);
@@ -18,6 +30,7 @@
   let gw = $derived(data?.gateway || {});
 
   let musicVol = $derived(musicDraft ?? (typeof aud.music_vol === "number" && aud.music_vol >= 0 ? aud.music_vol : 0));
+  let volLvl = $derived(pctToVolLevel(musicVol));
   let voiceVol = $derived(voiceDraft ?? (typeof aud.voice_vol === "number" && aud.voice_vol >= 0 ? aud.voice_vol : 0));
   let ytQueue = $derived(Array.isArray(yt.queue) ? yt.queue : []);
   let sleepMins = $derived(Number(yt.sleep_remaining_sec) > 0 ? Math.ceil(Number(yt.sleep_remaining_sec) / 60) : 0);
@@ -57,7 +70,7 @@
         <div class="stack">
           <div class={styles.sliderHdr}>
             <span>Музыка / AirPlay</span>
-            <strong>{Math.round(musicVol / 10)} / 10 ({musicVol}%)</strong>
+            <strong>{volLvl} / 10 ({musicVol}%)</strong>
           </div>
           <input
             type="range"
@@ -78,14 +91,14 @@
             onpointercancel={() => { musicDraft = null; setBusyInput(false); }}
           />
           <div class={styles.chips}>
-            {#each [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100] as pct}
+            {#each VOL_CURVE as pct, lvl}
               <button
                 type="button"
                 class={styles.chipBtn}
-                aria-pressed={Math.round(musicVol / 10) * 10 === pct}
+                aria-pressed={volLvl === lvl}
                 disabled={busy}
                 onclick={() => void runAction({ action: "volume", stream: "music", value: pct })}
-              >{pct / 10}</button>
+              >{lvl}</button>
             {/each}
           </div>
         </div>

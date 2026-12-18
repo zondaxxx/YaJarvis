@@ -20,10 +20,22 @@
   let scenes = $derived(data?.scenes || {});
   let sen = $derived(data?.sensors || {});
   let svc = $derived(data?.services || {});
+  const VOL_CURVE = [0, 2, 4, 7, 12, 18, 27, 38, 54, 74, 100];
+  function pctToVolLevel(pct) {
+    const clamped = Math.min(100, Math.max(0, Number(pct) || 0));
+    let best = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < VOL_CURVE.length; i++) {
+      const diff = Math.abs(VOL_CURVE[i] - clamped);
+      if (diff < bestDiff) { bestDiff = diff; best = i; }
+    }
+    return best;
+  }
+
   let al = $derived(data?.alice || {});
   let hk = $derived(data?.homekit || {});
   let musicVol = $derived(typeof data?.audio?.music_vol === "number" && data.audio.music_vol >= 0 ? data.audio.music_vol : 0);
-  let volLvl = $derived(Math.min(10, Math.max(0, Math.round(musicVol / 10))));
+  let volLvl = $derived(pctToVolLevel(musicVol));
 
   let isProjHome = $derived(String(tv.home_activity || "").includes("com.petrobot.hume"));
   let ytReady = $derived(Boolean(tv.youtube_tv_installed || tv.youtube_installed));
@@ -192,13 +204,13 @@
           </div>
           <div class={styles.chips}>
             <span class="meta">Уровень ({volLvl}/10):</span>
-            {#each [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as lvl}
+            {#each VOL_CURVE as pct, lvl}
               <button
                 type="button"
                 class={styles.chipBtn}
                 aria-pressed={volLvl === lvl}
                 disabled={busy}
-                onclick={() => void runAction({ action: "volume", stream: "music", value: lvl * 10 })}
+                onclick={() => void runAction({ action: "volume", stream: "music", value: pct })}
               >{lvl}</button>
             {/each}
           </div>

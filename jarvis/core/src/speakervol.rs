@@ -66,12 +66,20 @@ pub fn master_level_from_pct(pct: i64) -> f64 {
         .unwrap_or(4.0)
 }
 
+const ANDROID_VOL_CURVE: [i64; 11] = [0, 2, 4, 7, 12, 18, 27, 38, 54, 74, 100];
+
 pub(crate) fn android_pct_for_level(lvl: i64) -> i64 {
-    lvl.clamp(0, 10) * 10
+    ANDROID_VOL_CURVE[lvl.clamp(0, 10) as usize]
 }
 
 pub(crate) fn android_level_from_pct(pct: i64) -> i64 {
-    ((pct.clamp(0, 100) + 5) / 10).clamp(0, 10)
+    let pct = pct.clamp(0, 100);
+    ANDROID_VOL_CURVE
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, p)| (p - pct).abs())
+        .map(|(i, _)| i as i64)
+        .unwrap_or(5)
 }
 
 fn level_from_pct_platform(pct: i64) -> f64 {
@@ -740,10 +748,10 @@ fn android_external_media_playing() -> bool {
 }
 
 pub(crate) fn android_duck_target(cur: i64) -> Option<i64> {
-    if cur <= 8 {
+    if cur <= 4 {
         return None;
     }
-    let ducked = (cur * 30 / 100).max(8);
+    let ducked = (cur * 30 / 100).max(2);
     (ducked < cur).then_some(ducked)
 }
 
@@ -1567,16 +1575,18 @@ pcm.dmix_spk {
     }
 
     #[test]
-    fn maps_android_volume_steps_linearly_0_to_10() {
-        for lvl in 0..=10 {
-            let pct = android_pct_for_level(lvl);
-            assert_eq!(pct, lvl * 10);
+    fn maps_android_volume_curve_0_to_10() {
+        let want = [0, 2, 4, 7, 12, 18, 27, 38, 54, 74, 100];
+        for (lvl, &pct) in want.iter().enumerate() {
+            let lvl = lvl as i64;
+            assert_eq!(android_pct_for_level(lvl), pct);
             assert_eq!(android_level_from_pct(pct), lvl);
         }
-        assert_eq!(android_level_from_pct(2), 0);
-        assert_eq!(android_level_from_pct(12), 1);
-        assert_eq!(android_level_from_pct(25), 3);
-        assert_eq!(android_level_from_pct(98), 10);
+        assert_eq!(android_level_from_pct(1), 0);
+        assert_eq!(android_level_from_pct(3), 1);
+        assert_eq!(android_level_from_pct(6), 3);
+        assert_eq!(android_level_from_pct(20), 5);
+        assert_eq!(android_level_from_pct(95), 10);
     }
 
     #[test]
@@ -1668,10 +1678,11 @@ mod voice_step_tests {
 
     #[test]
     fn computes_android_duck_target_safely() {
-        assert_eq!(android_duck_target(50), Some(15));
-        assert_eq!(android_duck_target(25), Some(8));
-        assert_eq!(android_duck_target(60), Some(18));
-        assert_eq!(android_duck_target(8), None);
+        assert_eq!(android_duck_target(54), Some(16));
+        assert_eq!(android_duck_target(18), Some(5));
+        assert_eq!(android_duck_target(7), Some(2));
+        assert_eq!(android_duck_target(4), None);
+        assert_eq!(android_duck_target(2), None);
         assert_eq!(android_duck_target(0), None);
     }
 
