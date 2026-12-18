@@ -1859,6 +1859,10 @@ mod tests {
             json!({"action": "spotify", "op": "play_track", "text": "Daft Punk"})
         );
         assert_eq!(
+            build_station_payload(&json!({"action": "spotify_play", "query": "Моргенштерн Повод Spotify"})).unwrap(),
+            json!({"action": "spotify", "op": "play_track", "text": "Моргенштерн Повод"})
+        );
+        assert_eq!(
             build_station_payload(&json!({"action": "open_app", "app": "apple_tv"})).unwrap(),
             json!({"action": "tv", "op": "launch_home"})
         );
@@ -1893,6 +1897,42 @@ mod tests {
     }
 }
 
+pub(crate) fn sanitize_spotify_query(raw: &str) -> String {
+    let mut s = raw.trim();
+    for p in [
+        "включи ", "поставь ", "найди ", "поищи ", "вруби ", "запусти ",
+        "трек ", "песню ", "песня ",
+    ] {
+        if s.to_lowercase().starts_with(p)
+            && let Some((byte_idx, _)) = s.char_indices().nth(p.chars().count())
+        {
+            s = s[byte_idx..].trim();
+        }
+    }
+    loop {
+        let low = s.to_lowercase();
+        let mut cut = None;
+        for suf in [
+            " пожалуйста",
+            " в spotify", " на spotify", " через spotify", " spotify",
+            " в спотифае", " в спотифай", " на спотифай", " спотифае", " спотифая", " спотифай",
+            " в спотике", " в спотик", " на спотик", " спотике", " спотик",
+        ] {
+            if low.ends_with(suf) {
+                let keep = s.chars().count().saturating_sub(suf.chars().count());
+                cut = s.char_indices().nth(keep).map(|(i, _)| i);
+                break;
+            }
+        }
+        if let Some(idx) = cut {
+            s = s[..idx].trim();
+        } else {
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
 pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
     let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let act = field("action");
@@ -1906,7 +1946,7 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
         }
         "spotify_dj" => Ok(json!({"action": "spotify", "op": "dj"})),
         "spotify_play" => {
-            let q = field("query");
+            let q = sanitize_spotify_query(&field("query"));
             if q.is_empty() {
                 return Err("Укажи трек или исполнителя для Spotify.".into());
             }
