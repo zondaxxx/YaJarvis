@@ -19,6 +19,14 @@ pub struct WakeHit {
     pub is_default: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct WakeRejected {
+    pub phrase: String,
+    pub peak: f32,
+    pub confirm: f32,
+    pub threshold: f32,
+}
+
 #[derive(Clone, Debug)]
 struct WakeSlot {
     key: String,
@@ -32,6 +40,7 @@ pub struct Detector {
     extra_kws: Vec<(Box<dyn Wake>, WakeSlot)>,
     last_prob: f32,
     default_prob: f32,
+    last_rejected: Option<WakeRejected>,
 }
 
 impl Detector {
@@ -41,6 +50,7 @@ impl Detector {
             extra_kws: Vec::new(),
             last_prob: 0.0,
             default_prob: 0.0,
+            last_rejected: None,
         }
     }
 
@@ -57,6 +67,10 @@ impl Detector {
         self.default_prob
     }
 
+    pub fn take_rejected(&mut self) -> Option<WakeRejected> {
+        self.last_rejected.take()
+    }
+
     pub fn reset(&mut self) {
         if let Some((oww, _)) = &mut self.multi_oww {
             oww.reset();
@@ -64,15 +78,20 @@ impl Detector {
         for (kws, _) in &mut self.extra_kws {
             kws.reset();
         }
+        self.last_rejected = None;
     }
 
     pub fn feed(&mut self, pcm: &[i16]) -> Option<WakeHit> {
+        self.feed_with_music(pcm, false)
+    }
+
+    pub fn feed_with_music(&mut self, pcm: &[i16], music_active: bool) -> Option<WakeHit> {
         let mut oww_hit: Option<WakeHit> = None;
         let mut max_p = 0.0f32;
         let mut default_p = 0.0f32;
 
         if let Some((oww, slots)) = &mut self.multi_oww {
-            if let Some((idx, prob)) = oww.feed(pcm)
+            if let Some((idx, prob)) = oww.feed_with_music(pcm, music_active)
                 && let Some(slot) = slots.get(idx)
             {
                 oww_hit = Some(WakeHit {
@@ -81,6 +100,17 @@ impl Detector {
                     profile_id: slot.profile_id.clone(),
                     prob,
                     is_default: slot.is_default,
+                });
+            }
+            if oww_hit.is_none()
+                && let Some((idx, peak, confirm, threshold)) = oww.take_rejected()
+                && let Some(slot) = slots.get(idx)
+            {
+                self.last_rejected = Some(WakeRejected {
+                    phrase: slot.phrase.clone(),
+                    peak,
+                    confirm,
+                    threshold,
                 });
             }
             max_p = max_p.max(oww.last_prob());
@@ -121,6 +151,7 @@ impl Detector {
 
         match (oww_hit, kws_hit) {
             (Some(oh), Some((win_idx, kh))) => {
+                self.last_rejected = None;
                 if kh.prob > oh.prob {
                     if let Some((oww, _)) = &mut self.multi_oww {
                         oww.reset();
@@ -139,12 +170,14 @@ impl Detector {
                 }
             }
             (Some(oh), None) => {
+                self.last_rejected = None;
                 for (kws, _) in &mut self.extra_kws {
                     kws.reset();
                 }
                 Some(oh)
             }
             (None, Some((win_idx, kh))) => {
+                self.last_rejected = None;
                 if let Some((oww, _)) = &mut self.multi_oww {
                     oww.reset();
                 }
@@ -379,6 +412,7 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
         extra_kws,
         last_prob: 0.0,
         default_prob: 0.0,
+        last_rejected: None,
     };
     let ready = det.has_slots();
     Loaded {

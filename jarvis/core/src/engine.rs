@@ -77,6 +77,70 @@ const WAKE_INTERRUPT_AEC_GRACE: Duration = Duration::from_millis(550);
 const WAKE_INTERRUPT_MIN_PROB: f32 = 0.88;
 const MAX_SILENT_SESSION: Duration = Duration::from_secs(45);
 const MAX_UNANSWERED_WAKE: Duration = Duration::from_secs(15);
+const AUDIO_VIZ_SHM_PATH: &str = "/data/local/tmp/audio-viz.shm";
+const AUDIO_VIZ_MAGIC: u32 = 0x5956_495A;
+const SPEAKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const SPEAKER_MUSIC_HOLD: Duration = Duration::from_millis(1500);
+const WAKE_REJECT_LOG_COOLDOWN: Duration = Duration::from_secs(3);
+
+fn monotonic_ms() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec as u64) / 1_000_000)
+    } else {
+        0
+    }
+}
+
+fn parse_audio_viz_active(raw: &[u8], now_mono_ms: u64) -> bool {
+    if raw.len() < 54 {
+        return false;
+    }
+    let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let active_source = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+    let updated_ms = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let peak_rms = raw[53];
+    if magic != AUDIO_VIZ_MAGIC || active_source == 0 || now_mono_ms.abs_diff(updated_ms) > 1500 {
+        return false;
+    }
+    let min_rms = if active_source == 1 || active_source == 2 { 4 } else { 6 };
+    peak_rms >= min_rms
+}
+
+#[derive(Default)]
+struct SpeakerActivityTracker {
+    last_poll: Option<Instant>,
+    last_active: Option<Instant>,
+    raw_active: bool,
+}
+
+impl SpeakerActivityTracker {
+    fn is_active(&mut self, now: Instant) -> bool {
+        if crate::web::station::is_available()
+            && self
+                .last_poll
+                .is_none_or(|t| now.saturating_duration_since(t) >= SPEAKER_POLL_INTERVAL)
+        {
+            self.last_poll = Some(now);
+            let active = std::fs::read(AUDIO_VIZ_SHM_PATH)
+                .is_ok_and(|raw| parse_audio_viz_active(&raw, monotonic_ms()));
+            self.raw_active = active;
+            if active {
+                self.last_active = Some(now);
+            }
+        }
+        self.raw_active
+            || self
+                .last_active
+                .is_some_and(|t| now.saturating_duration_since(t) < SPEAKER_MUSIC_HOLD)
+    }
+}
 
 fn session_stuck_silent(
     by_word: bool,
@@ -1444,6 +1508,8 @@ impl Engine {
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
                 let mut gate = BargeGate::default();
+                let mut speaker_activity = SpeakerActivityTracker::default();
+                let mut last_rej_log: Option<Instant> = None;
                 for raw in rx {
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
@@ -1531,7 +1597,27 @@ impl Engine {
                         }
                     }
                     let ready = e.listener.ready.load(Ordering::Relaxed);
-                    let hit = if ready && enabled { det.feed(&raw) } else { None }; // поток признаков непрерывный, и во время разговора
+                    let now_mic = Instant::now();
+                    let music_guard = e.music_playing() || e.player.playing() || speaker_activity.is_active(now_mic);
+                    let hit = if ready && enabled {
+                        det.feed_with_music(&raw, music_guard)
+                    } else {
+                        None
+                    }; // поток признаков непрерывный, и во время разговора
+                    if hit.is_none()
+                        && let Some(rej) = det.take_rejected()
+                        && last_rej_log.is_none_or(|t| now_mic.saturating_duration_since(t) >= WAKE_REJECT_LOG_COOLDOWN)
+                    {
+                        last_rej_log = Some(now_mic);
+                        log::info!(
+                            "Джарвис: отсеяно ложное срабатывание {} («{}», пик {:.2}, след. {:.2}, порог {:.2})",
+                            if music_guard { "на фоне музыки" } else { "всплеск" },
+                            rej.phrase,
+                            rej.peak,
+                            rej.confirm,
+                            rej.threshold,
+                        );
+                    }
                     let prob = det.last_prob();
                     e.listener.last_prob.store(prob.to_bits(), Ordering::Relaxed);
                     if training_enabled {
@@ -1813,7 +1899,9 @@ impl Engine {
     fn station_media_playing(&self) -> bool {
         crate::web::station::is_available()
             && (std::path::Path::new("/data/local/tmp/spotify_tv.active").exists()
-                || std::path::Path::new("/data/local/tmp/video_tv.active").exists())
+                || std::path::Path::new("/data/local/tmp/video_tv.active").exists()
+                || std::path::Path::new("/data/local/tmp/airplay.active").exists()
+                || std::path::Path::new("/data/local/tmp/ytmusic.active").exists())
     }
 
     fn station_media_paused(&self) -> bool {
@@ -5847,6 +5935,35 @@ mod tests {
         assert!(!super::should_wake_interrupt(true, true, false, Some(now - ms(800)), 0.72, now));
         // Уверенный оклик после окна сходимости — перебиваем.
         assert!(super::should_wake_interrupt(true, true, false, Some(now - ms(800)), 0.92, now));
+    }
+
+    #[test]
+    fn audio_viz_active_parses_fresh_speaker_and_rejects_stale_or_silent() {
+        let make = |magic: u32, src: u32, updated_ms: u64, peak_rms: u8| {
+            let mut buf = vec![0u8; 56];
+            buf[0..4].copy_from_slice(&magic.to_le_bytes());
+            buf[12..16].copy_from_slice(&src.to_le_bytes());
+            buf[16..24].copy_from_slice(&updated_ms.to_le_bytes());
+            buf[53] = peak_rms;
+            buf
+        };
+        let now = 10_000u64;
+        // Fresh speaker output above threshold
+        assert!(super::parse_audio_viz_active(&make(super::AUDIO_VIZ_MAGIC, 3, now - 200, 12), now));
+        // Fresh AirPlay / Spotify output above lower threshold
+        assert!(super::parse_audio_viz_active(&make(super::AUDIO_VIZ_MAGIC, 1, now - 100, 4), now));
+        assert!(super::parse_audio_viz_active(&make(super::AUDIO_VIZ_MAGIC, 2, now - 100, 4), now));
+        // Low peak_rms rejected
+        assert!(!super::parse_audio_viz_active(&make(super::AUDIO_VIZ_MAGIC, 3, now - 100, 5), now));
+        assert!(!super::parse_audio_viz_active(&make(super::AUDIO_VIZ_MAGIC, 1, now - 100, 3), now));
+        // Stale timestamp rejected
+        assert!(!super::parse_audio_viz_active(&make(super::AUDIO_VIZ_MAGIC, 3, now - 2000, 40), now));
+        // Active source 0 rejected
+        assert!(!super::parse_audio_viz_active(&make(super::AUDIO_VIZ_MAGIC, 0, now - 50, 40), now));
+        // Wrong magic rejected
+        assert!(!super::parse_audio_viz_active(&make(0x1234_5678, 3, now - 50, 40), now));
+        // Short buffer rejected
+        assert!(!super::parse_audio_viz_active(&[0u8; 40], now));
     }
 
     #[tokio::test]

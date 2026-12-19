@@ -14,6 +14,12 @@ const HOP: usize = 160;
 const MELS: usize = 32;
 const BINS: usize = NFFT / 2 + 1;
 const DROP: usize = 4; // окна сети начинаются с кадра 4 (как у openWakeWord при шаге 8)
+pub const MUSIC_WAKE_MIN_PROB: f32 = 0.88;
+const MUSIC_CONFIRM_MIN_PROB: f32 = 0.55;
+const MUSIC_PEAK_CONFIRM_PROB: f32 = 0.96;
+const MUSIC_PEAK_CONFIRM_FLOOR: f32 = 0.35;
+const QUIET_SINGLE_SPIKE_MAX: f32 = 0.85;
+const QUIET_CONFIRM_MIN_PROB: f32 = 0.25;
 
 /// После каких свёрток (1-based) пулинг (время×мелы).
 fn pool_after(i: usize) -> Option<(usize, usize)> {
@@ -178,6 +184,7 @@ pub struct OwwHead {
     pending: u32,
     peak: f32,
     pub last_wake_prob: f32,
+    last_rejected: Option<(f32, f32, f32)>,
     h1: Vec<f32>,
 }
 
@@ -234,6 +241,7 @@ impl OwwHead {
             pending: 0,
             peak: 0.0,
             last_wake_prob: 0.0,
+            last_rejected: None,
             h1: vec![0.0; h],
         })
     }
@@ -243,6 +251,10 @@ impl OwwHead {
     }
 
     pub fn eval(&mut self, ring: &[Vec<f32>], sensitivity: i64) -> bool {
+        self.eval_with_music(ring, sensitivity, false)
+    }
+
+    pub fn eval_with_music(&mut self, ring: &[Vec<f32>], sensitivity: i64, music_active: bool) -> bool {
         if ring.len() < self.seq {
             return false;
         }
@@ -262,38 +274,69 @@ impl OwwHead {
             acc += a * self.w3[j];
         }
         let p = (1.0 / (1.0 + (-(acc as f64)).exp())) as f32;
-        self.detect(p, sensitivity)
+        self.detect_with_music(p, sensitivity, music_active)
     }
 
     fn detect(&mut self, p: f32, sensitivity: i64) -> bool {
+        self.detect_with_music(p, sensitivity, false)
+    }
+
+    pub fn detect_with_music(&mut self, p: f32, sensitivity: i64, music_active: bool) -> bool {
         self.last_prob = p;
         if self.cooldown > 0 {
             self.cooldown -= 1;
             return false;
         }
+        let s = sensitivity.clamp(1, 10) as usize;
+        let base_thr = self.thresholds[s - 1];
+        let thr = if music_active {
+            base_thr.max(MUSIC_WAKE_MIN_PROB)
+        } else {
+            base_thr
+        };
         if self.pending > 0 {
-            self.peak = self.peak.max(p);
+            let peak = self.peak.max(p);
             self.pending -= 1;
             if self.pending == 0 {
-                self.last_wake_prob = self.peak;
-                self.cooldown = 21;
-                return true;
+                let confirmed = if music_active {
+                    peak >= thr
+                        && (p >= MUSIC_CONFIRM_MIN_PROB
+                            || (peak >= MUSIC_PEAK_CONFIRM_PROB && p >= MUSIC_PEAK_CONFIRM_FLOOR))
+                } else {
+                    peak >= QUIET_SINGLE_SPIKE_MAX || p >= QUIET_CONFIRM_MIN_PROB
+                };
+                if confirmed {
+                    self.last_wake_prob = peak;
+                    self.cooldown = 21;
+                    self.last_rejected = None;
+                    return true;
+                }
+                self.last_rejected = Some((peak, p, thr));
+                self.cooldown = 4;
+                return false;
             }
             return false;
         }
-        let s = sensitivity.clamp(1, 10) as usize;
-        if p >= self.thresholds[s - 1] {
+        if p >= thr {
             // ждём 1 кадр (80 мс) на хвост/пик слова вместо 240 мс
             self.pending = 1;
             self.peak = p;
+        } else if music_active && p >= base_thr {
+            // На фоне музыки пограничный отклик логируем без кулдауна, чтобы не пропустить реальное «Джарвис».
+            self.last_rejected = Some((p, p, thr));
         }
         false
+    }
+
+    pub fn take_rejected(&mut self) -> Option<(f32, f32, f32)> {
+        self.last_rejected.take()
     }
 
     pub fn reset(&mut self) {
         // сеть потоковая: сброс контекста давал ~2,5 с «глухоты»; подавляем лишь повторный оклик
         self.cooldown = 12;
         self.pending = 0;
+        self.last_rejected = None;
     }
 
     pub fn suppress(&mut self, frames: u32) {
@@ -612,6 +655,7 @@ pub struct MultiOww {
     sensitivity: Box<dyn Fn() -> i64 + Send>,
     last_prob: f32,
     last_wake_prob: f32,
+    last_rejected: Option<(usize, f32, f32, f32)>,
 }
 
 impl MultiOww {
@@ -637,27 +681,37 @@ impl MultiOww {
             sensitivity,
             last_prob: 0.0,
             last_wake_prob: 0.0,
+            last_rejected: None,
         })
     }
 
     pub fn feed(&mut self, pcm: &[i16]) -> Option<(usize, f32)> {
+        self.feed_with_music(pcm, false)
+    }
+
+    pub fn feed_with_music(&mut self, pcm: &[i16], music_active: bool) -> Option<(usize, f32)> {
         let mut best_hit: Option<(usize, f32)> = None;
         let heads = &mut self.heads;
         let sens_fn = &self.sensitivity;
         let last_prob = &mut self.last_prob;
         let last_wake_prob = &mut self.last_wake_prob;
+        let last_rejected = &mut self.last_rejected;
         self.features.stream(pcm, |feats, _| {
             let sens = sens_fn();
             let mut max_p = 0.0f32;
             let mut step_best: Option<(usize, f32)> = None;
             for (idx, head) in heads.iter_mut().enumerate() {
-                let hit = head.eval(&feats.ring, sens);
+                let hit = head.eval_with_music(&feats.ring, sens, music_active);
                 max_p = max_p.max(head.last_prob);
                 if hit {
                     let wp = head.last_wake_prob;
                     if step_best.is_none_or(|(_, prev)| wp > prev) {
                         step_best = Some((idx, wp));
                     }
+                } else if let Some((peak, confirm, thr)) = head.take_rejected()
+                    && last_rejected.is_none_or(|(_, prev_peak, _, _)| peak > prev_peak)
+                {
+                    *last_rejected = Some((idx, peak, confirm, thr));
                 }
             }
             *last_prob = max_p;
@@ -668,18 +722,27 @@ impl MultiOww {
                     }
                 }
                 *last_wake_prob = win_prob;
+                *last_rejected = None;
                 if best_hit.is_none_or(|(_, prev)| win_prob > prev) {
                     best_hit = Some((win_idx, win_prob));
                 }
             }
         });
+        if best_hit.is_some() {
+            self.last_rejected = None;
+        }
         best_hit
+    }
+
+    pub fn take_rejected(&mut self) -> Option<(usize, f32, f32, f32)> {
+        self.last_rejected.take()
     }
 
     pub fn reset(&mut self) {
         for head in &mut self.heads {
             head.reset();
         }
+        self.last_rejected = None;
     }
 
     pub fn last_prob(&self) -> f32 {
@@ -819,5 +882,65 @@ mod tests {
         assert!(multi.heads[0].detect(0.7, 5));
         multi.heads[1].suppress(21);
         assert!(!multi.heads[1].detect(0.9, 5));
+    }
+
+    #[test]
+    fn music_mode_raises_threshold_and_rejects_single_frame_spikes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let feat = std::fs::read(root.join("models/oww.bin")).unwrap();
+        let head = std::fs::read(root.join("models/wake_oww.bin")).unwrap();
+        let mut oww = Oww::load(&feat, &head, Box::new(|| 7)).unwrap();
+        let base_thr = oww.head.thresholds[6];
+        assert!(base_thr < MUSIC_WAKE_MIN_PROB);
+
+        // During music at sens=7: 0.78 -> 0.78 stays below MUSIC_WAKE_MIN_PROB and logs rejection.
+        assert!(!oww.head.detect_with_music(0.78, 7, true));
+        let rej = oww.head.take_rejected().unwrap();
+        assert!((rej.0 - 0.78).abs() < 1e-6);
+        assert!((rej.2 - MUSIC_WAKE_MIN_PROB).abs() < 1e-6);
+        assert!(!oww.head.detect_with_music(0.78, 7, true));
+        assert!(oww.head.take_rejected().is_some());
+
+        // During music: single-frame transient spike 0.91 -> 0.12 is rejected with cooldown.
+        assert!(!oww.head.detect_with_music(0.91, 7, true));
+        assert!(!oww.head.detect_with_music(0.12, 7, true));
+        let rej = oww.head.take_rejected().unwrap();
+        assert!((rej.0 - 0.91).abs() < 1e-6);
+        assert!((rej.1 - 0.12).abs() < 1e-6);
+        // Drain cooldown (4 frames)
+        for _ in 0..4 {
+            assert!(!oww.head.detect_with_music(0.95, 7, true));
+        }
+
+        // During music: sustained wake 0.90 -> 0.62 fires.
+        assert!(!oww.head.detect_with_music(0.90, 7, true));
+        assert!(oww.head.detect_with_music(0.62, 7, true));
+        assert!((oww.wake_prob() - 0.90).abs() < 1e-6);
+        assert!(oww.head.take_rejected().is_none());
+        // Drain cooldown (21 frames)
+        for _ in 0..21 {
+            assert!(!oww.head.detect_with_music(0.99, 7, true));
+        }
+
+        // During music: strong peak 0.97 -> 0.40 fires.
+        assert!(!oww.head.detect_with_music(0.97, 7, true));
+        assert!(oww.head.detect_with_music(0.40, 7, true));
+        assert!((oww.wake_prob() - 0.97).abs() < 1e-6);
+        for _ in 0..21 {
+            assert!(!oww.head.detect_with_music(0.0, 7, false));
+        }
+
+        // Quiet mode: marginal single-frame pop 0.70 -> 0.05 is rejected.
+        assert!(!oww.head.detect_with_music(0.70, 7, false));
+        assert!(!oww.head.detect_with_music(0.05, 7, false));
+        assert!(oww.head.take_rejected().is_some());
+        for _ in 0..4 {
+            assert!(!oww.head.detect_with_music(0.0, 7, false));
+        }
+
+        // Quiet mode: sustained 0.70 -> 0.35 fires.
+        assert!(!oww.head.detect_with_music(0.70, 7, false));
+        assert!(oww.head.detect_with_music(0.35, 7, false));
+        assert!((oww.wake_prob() - 0.70).abs() < 1e-6);
     }
 }
