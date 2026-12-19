@@ -14,10 +14,10 @@ const HOP: usize = 160;
 const MELS: usize = 32;
 const BINS: usize = NFFT / 2 + 1;
 const DROP: usize = 4; // окна сети начинаются с кадра 4 (как у openWakeWord при шаге 8)
-pub const MUSIC_WAKE_MIN_PROB: f32 = 0.88;
-const MUSIC_CONFIRM_MIN_PROB: f32 = 0.55;
-const MUSIC_PEAK_CONFIRM_PROB: f32 = 0.96;
-const MUSIC_PEAK_CONFIRM_FLOOR: f32 = 0.35;
+pub const MUSIC_WAKE_MIN_PROB: f32 = 0.90;
+const MUSIC_CONFIRM_MIN_PROB: f32 = 0.62;
+const MUSIC_PEAK_CONFIRM_PROB: f32 = 0.97;
+const MUSIC_PEAK_CONFIRM_FLOOR: f32 = 0.42;
 const QUIET_SINGLE_SPIKE_MAX: f32 = 0.85;
 const QUIET_CONFIRM_MIN_PROB: f32 = 0.25;
 
@@ -901,31 +901,31 @@ mod tests {
         assert!(!oww.head.detect_with_music(0.78, 7, true));
         assert!(oww.head.take_rejected().is_some());
 
-        // During music: single-frame transient spike 0.91 -> 0.12 is rejected with cooldown.
-        assert!(!oww.head.detect_with_music(0.91, 7, true));
+        // During music: single-frame transient spike 0.92 -> 0.12 is rejected with cooldown.
+        assert!(!oww.head.detect_with_music(0.92, 7, true));
         assert!(!oww.head.detect_with_music(0.12, 7, true));
         let rej = oww.head.take_rejected().unwrap();
-        assert!((rej.0 - 0.91).abs() < 1e-6);
+        assert!((rej.0 - 0.92).abs() < 1e-6);
         assert!((rej.1 - 0.12).abs() < 1e-6);
         // Drain cooldown (4 frames)
         for _ in 0..4 {
             assert!(!oww.head.detect_with_music(0.95, 7, true));
         }
 
-        // During music: sustained wake 0.90 -> 0.62 fires.
-        assert!(!oww.head.detect_with_music(0.90, 7, true));
-        assert!(oww.head.detect_with_music(0.62, 7, true));
-        assert!((oww.wake_prob() - 0.90).abs() < 1e-6);
+        // During music: sustained wake 0.91 -> 0.64 fires.
+        assert!(!oww.head.detect_with_music(0.91, 7, true));
+        assert!(oww.head.detect_with_music(0.64, 7, true));
+        assert!((oww.wake_prob() - 0.91).abs() < 1e-6);
         assert!(oww.head.take_rejected().is_none());
         // Drain cooldown (21 frames)
         for _ in 0..21 {
             assert!(!oww.head.detect_with_music(0.99, 7, true));
         }
 
-        // During music: strong peak 0.97 -> 0.40 fires.
-        assert!(!oww.head.detect_with_music(0.97, 7, true));
-        assert!(oww.head.detect_with_music(0.40, 7, true));
-        assert!((oww.wake_prob() - 0.97).abs() < 1e-6);
+        // During music: strong peak 0.98 -> 0.45 fires.
+        assert!(!oww.head.detect_with_music(0.98, 7, true));
+        assert!(oww.head.detect_with_music(0.45, 7, true));
+        assert!((oww.wake_prob() - 0.98).abs() < 1e-6);
         for _ in 0..21 {
             assert!(!oww.head.detect_with_music(0.0, 7, false));
         }

@@ -80,7 +80,7 @@ const MAX_UNANSWERED_WAKE: Duration = Duration::from_secs(15);
 const AUDIO_VIZ_SHM_PATH: &str = "/data/local/tmp/audio-viz.shm";
 const AUDIO_VIZ_MAGIC: u32 = 0x5956_495A;
 const SPEAKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const SPEAKER_MUSIC_HOLD: Duration = Duration::from_millis(1500);
+const SPEAKER_MUSIC_HOLD: Duration = Duration::from_millis(4000);
 const WAKE_REJECT_LOG_COOLDOWN: Duration = Duration::from_secs(3);
 const CMD_SPOT_IDLE_HOLD: Duration = Duration::from_secs(3);
 const CMD_SPOT_WAKE_PEAK: f64 = 220.0;
@@ -307,6 +307,9 @@ impl SpeakerActivityTracker {
         {
             self.last_poll = Some(now);
             let active = is_speaker_audio_active_now()
+                || std::path::Path::new("/data/local/tmp/spotify_playing.active").exists()
+                || std::path::Path::new("/data/local/tmp/airplay.active").exists()
+                || std::path::Path::new("/data/local/tmp/ytmusic.active").exists()
                 || std::path::Path::new("/data/local/tmp/video_tv.active").exists()
                 || std::path::Path::new("/data/local/tmp/gaming.active").exists();
             self.raw_active = active;
@@ -1688,6 +1691,13 @@ impl Engine {
                 let mut activity = InputActivity::default();
                 let mut gate = BargeGate::default();
                 let mut speaker_activity = SpeakerActivityTracker::default();
+                if crate::vqe_ctl::is_standalone_vqe() {
+                    std::thread::spawn(|| {
+                        if let Some(lvl) = crate::speakervol::speaker_volume() {
+                            crate::vqe_ctl::set_volume(lvl);
+                        }
+                    });
+                }
                 let mut last_rej_log: Option<Instant> = None;
                 let mut cmd_spot_sound_until: Option<Instant> = None;
                 let mut cmd_spot_was_idle = true;
