@@ -95,6 +95,168 @@ fn should_feed_cmd_spotter(
     always_spot || (idle_allowed && sound_until.is_some_and(|until| now < until))
 }
 
+fn extract_delegated_task(full_task: &str) -> &str {
+    if let Some((_, rest)) = full_task.split_once("\n\nЗадача") {
+        if let Some((_, after_colon)) = rest.split_once(':') {
+            return after_colon.trim();
+        }
+        return rest.trim();
+    }
+    full_task.trim()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastStationTask {
+    SpotifyDj,
+    SpotifyPause,
+    SpotifyPlay,
+    SpotifyNext,
+    SpotifyPrev,
+    SpotifyLike,
+    GamingOn,
+    GamingOff,
+    TvPowerOn,
+    TvPowerOff,
+    TvHdmi1,
+    TvHdmi2,
+}
+
+fn classify_fast_station_task(task: &str) -> Option<FastStationTask> {
+    let t = task.trim().to_lowercase().replace('ё', "е");
+    if t.is_empty() || t.chars().count() > 80 || t.contains('\n') {
+        return None;
+    }
+    if t.contains(" и ")
+        || t.contains("найди")
+        || t.contains("фильм")
+        || t.contains("сериал")
+        || t.contains("кино")
+        || t.contains("погод")
+        || t.contains("таймер")
+        || t.contains("будильник")
+        || t.contains("напомн")
+        || t.contains("песню ")
+        || (t.contains("трек ")
+            && !t.contains("следующий трек")
+            && !t.contains("предыдущий трек")
+            && !t.contains("лайкни трек"))
+    {
+        return None;
+    }
+    if t.contains("игров")
+        && (t.contains("выключ")
+            || t.contains("выйт")
+            || t.contains("отключ")
+            || t.contains("законч")
+            || t.contains("стоп"))
+    {
+        return Some(FastStationTask::GamingOff);
+    }
+    if t.contains("игровой режим")
+        || t.contains("режим игры")
+        || (t.contains("включ") && t.contains("игров"))
+    {
+        return Some(FastStationTask::GamingOn);
+    }
+    if t.contains("моя волна")
+        || t.contains("мою волну")
+        || t.contains("моей волн")
+        || t.contains("spotify dj")
+        || t.contains("спотифай dj")
+        || t.contains("дидже")
+    {
+        return Some(FastStationTask::SpotifyDj);
+    }
+    if matches!(t.as_str(), "пауза" | "стоп")
+        || t.contains("поставь на паузу")
+        || t.contains("останови музыку")
+        || t.contains("выключи музыку")
+    {
+        return Some(FastStationTask::SpotifyPause);
+    }
+    if matches!(t.as_str(), "продолжи" | "играй")
+        || t.contains("продолжи музыку")
+        || t.contains("сними с паузы")
+        || t.contains("возобнови музыку")
+    {
+        return Some(FastStationTask::SpotifyPlay);
+    }
+    if matches!(t.as_str(), "дальше" | "следующий" | "следующий трек")
+        || t.contains("следующий трек")
+        || t.contains("переключи трек")
+        || t.contains("пропусти трек")
+    {
+        return Some(FastStationTask::SpotifyNext);
+    }
+    if matches!(t.as_str(), "назад" | "предыдущий" | "предыдущий трек")
+        || t.contains("предыдущий трек")
+    {
+        return Some(FastStationTask::SpotifyPrev);
+    }
+    if matches!(t.as_str(), "лайк") || t.contains("лайкни") || t.contains("поставь лайк") {
+        return Some(FastStationTask::SpotifyLike);
+    }
+    if t.contains("включи телевизор") || t.contains("включи тв") {
+        return Some(FastStationTask::TvPowerOn);
+    }
+    if t.contains("выключи телевизор") || t.contains("выключи тв") {
+        return Some(FastStationTask::TvPowerOff);
+    }
+    if (t.contains("playstation")
+        || t.contains("плейстейшн")
+        || t.contains("плойк")
+        || t.contains("hdmi 2"))
+        && (t.contains("переключ") || t.contains("включ") || t.contains("открой"))
+    {
+        return Some(FastStationTask::TvHdmi2);
+    }
+    if (t.contains("hdmi 1") || t.contains("на станцию") || t.contains("на алису"))
+        && t.contains("переключ")
+    {
+        return Some(FastStationTask::TvHdmi1);
+    }
+    None
+}
+
+async fn run_fast_station_task(host: &Host, task: FastStationTask) -> Result<chatgpt::BrainReply, String> {
+    use serde_json::json;
+    let (payload, close_dialog, suffix) = match task {
+        FastStationTask::SpotifyDj => (json!({"action": "spotify", "op": "dj"}), true, None),
+        FastStationTask::SpotifyPause => (json!({"action": "spotify", "op": "pause"}), true, None),
+        FastStationTask::SpotifyPlay => (json!({"action": "spotify", "op": "play"}), true, None),
+        FastStationTask::SpotifyNext => (json!({"action": "spotify", "op": "next"}), true, None),
+        FastStationTask::SpotifyPrev => (json!({"action": "spotify", "op": "prev"}), true, None),
+        FastStationTask::SpotifyLike => (json!({"action": "spotify", "op": "like"}), true, None),
+        FastStationTask::GamingOn => {
+            let (scene_res, light_note) = tokio::join!(
+                crate::web::station::call_action(json!({"action": "scene", "op": "gaming"})),
+                crate::tools::enable_gaming_podsvetka(host),
+            );
+            let msg = scene_res?;
+            let text = match light_note {
+                Some(note) => format!("{msg}. {note}"),
+                None => msg,
+            };
+            return Ok(chatgpt::BrainReply { text, close_dialog: true });
+        }
+        FastStationTask::GamingOff => (
+            json!({"action": "scene", "op": "gaming_off"}),
+            false,
+            Some("Коротко спроси хозяина: выключить телевизор или переключить обратно на Станцию?"),
+        ),
+        FastStationTask::TvPowerOn => (json!({"action": "cec", "op": "power_on"}), true, None),
+        FastStationTask::TvPowerOff => (json!({"action": "cec", "op": "standby"}), true, None),
+        FastStationTask::TvHdmi1 => (json!({"action": "cec", "op": "hdmi1"}), true, None),
+        FastStationTask::TvHdmi2 => (json!({"action": "cec", "op": "hdmi2"}), true, None),
+    };
+    let msg = crate::web::station::call_action(payload).await?;
+    let text = match suffix {
+        Some(extra) => format!("{msg}. {extra}"),
+        None => msg,
+    };
+    Ok(chatgpt::BrainReply { text, close_dialog })
+}
+
 pub(crate) fn is_speaker_audio_active_now() -> bool {
     std::fs::read(AUDIO_VIZ_SHM_PATH).is_ok_and(|raw| parse_audio_viz_active(&raw, monotonic_ms()))
 }
@@ -2557,8 +2719,35 @@ impl Engine {
         Arc::new(move |task: String| {
             let (host, tools, p) = (host.clone(), tools.clone(), p.clone());
             Box::pin(async move {
-                // вход и подготовка дома параллельно; инструменты зависят от загруженного каталога
                 let t0 = Instant::now();
+                let raw_task = extract_delegated_task(&task);
+                if crate::web::station::is_available()
+                    && let Some(fast) = classify_fast_station_task(raw_task)
+                    && let Ok(reply) = run_fast_station_task(&host, fast).await
+                {
+                    log::info!(
+                        "бэкенд: быстрый локальный путь (station) за {:.2} с",
+                        t0.elapsed().as_secs_f64()
+                    );
+                    return Ok(reply);
+                }
+                if !raw_task.is_empty()
+                    && !raw_task.contains('\n')
+                    && raw_task.chars().count() <= 60
+                    && let Some(r) = tools.fast_smart_home(raw_task).await
+                    && r.ok
+                {
+                    log::info!(
+                        "бэкенд: быстрый локальный путь ({}) за {:.2} с",
+                        r.route,
+                        t0.elapsed().as_secs_f64()
+                    );
+                    return Ok(chatgpt::BrainReply {
+                        text: r.answer,
+                        close_dialog: false,
+                    });
+                }
+                // вход и подготовка дома параллельно; инструменты зависят от загруженного каталога
                 let ((ctx, defs), auth) = tokio::join!(tools.prepare(), async {
                     host.provider("chatgpt")?.request("auth.token", serde_json::Value::Null, Duration::from_secs(20)).await
                 });
@@ -6162,6 +6351,40 @@ mod tests {
         assert_eq!(classify_spot_command("включи блютуз", true, false, false), SpotAction::Bluetooth(true));
         assert_eq!(classify_spot_command("выключи блютуз", true, true, false), SpotAction::Bluetooth(false));
         assert_eq!(classify_spot_command("включи блютуз", false, false, false), SpotAction::Ignore);
+    }
+
+    #[test]
+    fn extract_delegated_task_strips_history_wrapper() {
+        let wrapped = "Разговор до этого:\nuser: привет\n\nЗадача от голосового ассистента — выполни её с учётом разговора выше: включи мою волну";
+        assert_eq!(super::extract_delegated_task(wrapped), "включи мою волну");
+        assert_eq!(super::extract_delegated_task("  пауза  "), "пауза");
+    }
+
+    #[test]
+    fn classify_fast_station_task_matches_simple_intents_and_defers_complex_queries() {
+        use super::{FastStationTask as T, classify_fast_station_task as c};
+        assert_eq!(c("включи мою волну"), Some(T::SpotifyDj));
+        assert_eq!(c("Запусти Spotify DJ"), Some(T::SpotifyDj));
+        assert_eq!(c("пауза"), Some(T::SpotifyPause));
+        assert_eq!(c("поставь на паузу"), Some(T::SpotifyPause));
+        assert_eq!(c("продолжи музыку"), Some(T::SpotifyPlay));
+        assert_eq!(c("следующий трек"), Some(T::SpotifyNext));
+        assert_eq!(c("предыдущий трек"), Some(T::SpotifyPrev));
+        assert_eq!(c("лайкни трек"), Some(T::SpotifyLike));
+        assert_eq!(c("включи игровой режим"), Some(T::GamingOn));
+        assert_eq!(c("выключи игровой режим"), Some(T::GamingOff));
+        assert_eq!(c("включи телевизор"), Some(T::TvPowerOn));
+        assert_eq!(c("выключи тв"), Some(T::TvPowerOff));
+        assert_eq!(c("переключи на PlayStation"), Some(T::TvHdmi2));
+        assert_eq!(c("переключи на HDMI 1"), Some(T::TvHdmi1));
+
+        // Compound / search / unrelated queries must go to LLM
+        assert_eq!(c("включи мою волну и выключи свет"), None);
+        assert_eq!(c("включи песню моргенштерн кадиллак"), None);
+        assert_eq!(c("найди фильм интерстеллар"), None);
+        assert_eq!(c("какая погода"), None);
+        assert_eq!(c("поставь таймер на 5 минут"), None);
+        assert_eq!(c("какой сейчас трек играет"), None);
     }
 
     #[test]

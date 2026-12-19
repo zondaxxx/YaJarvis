@@ -552,43 +552,167 @@ typedef struct {
     uint64_t updated_ms;
 } SpkState;
 
-static void update_viz_shm(AudioVizShm *shm, const int16_t *stereo, uint32_t frames, uint32_t rate, uint64_t now_ms) {
-    if (!shm || !stereo || frames == 0) return;
+#define VIZ_FFT_N 512
+
+typedef struct {
+    int inited;
+    uint32_t eff_rate;
+    uint64_t last_push_ms;
+    float agc_env;
+    float hann[VIZ_FFT_N];
+    float cos_tab[VIZ_FFT_N / 2];
+    float sin_tab[VIZ_FFT_N / 2];
+    int bitrev[VIZ_FFT_N];
+    int bin_lo[AUDIO_VIZ_NUM_BANDS];
+    int bin_hi[AUDIO_VIZ_NUM_BANDS];
+    float sample_ring[VIZ_FFT_N];
+    int ring_have;
+    float smooth_bands[AUDIO_VIZ_NUM_BANDS];
+    float re[VIZ_FFT_N];
+    float im[VIZ_FFT_N];
+} VizFftState;
+
+static void viz_fft_init(VizFftState *v) {
+    memset(v, 0, sizeof(*v));
+    v->inited = 1;
+    v->agc_env = 0.05f;
+    for (int i = 0; i < VIZ_FFT_N; i++) {
+        v->hann[i] = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * (float)i / (float)(VIZ_FFT_N - 1));
+        int r = 0;
+        for (int b = 0; b < 9; b++) r = (r << 1) | ((i >> b) & 1);
+        v->bitrev[i] = r;
+    }
+    for (int i = 0; i < VIZ_FFT_N / 2; i++) {
+        float ang = -2.0f * (float)M_PI * (float)i / (float)VIZ_FFT_N;
+        v->cos_tab[i] = cosf(ang);
+        v->sin_tab[i] = sinf(ang);
+    }
+}
+
+static void viz_fft_update_bins(VizFftState *v, uint32_t eff_rate) {
+    if (eff_rate < 8000u) eff_rate = 16000u;
+    if (v->eff_rate == eff_rate) return;
+    v->eff_rate = eff_rate;
+    double fmin = 45.0;
+    double fmax = (double)eff_rate * 0.40;
+    if (fmax > 10000.0) fmax = 10000.0;
+    for (int i = 0; i < AUDIO_VIZ_NUM_BANDS; i++) {
+        double f0 = fmin * pow(fmax / fmin, (double)i / AUDIO_VIZ_NUM_BANDS);
+        double f1 = fmin * pow(fmax / fmin, (double)(i + 1) / AUDIO_VIZ_NUM_BANDS);
+        int lo = (int)(f0 * VIZ_FFT_N / (double)eff_rate);
+        int hi = (int)(f1 * VIZ_FFT_N / (double)eff_rate);
+        if (lo < 1) lo = 1;
+        if (hi <= lo) hi = lo + 1;
+        if (hi > VIZ_FFT_N / 2) hi = VIZ_FFT_N / 2;
+        v->bin_lo[i] = lo;
+        v->bin_hi[i] = hi;
+    }
+}
+
+static void update_viz_shm(VizFftState *v, AudioVizShm *shm, const int16_t *stereo, uint32_t frames, uint32_t rate, uint64_t now_ms) {
+    if (!v || !shm || !stereo || frames == 0) return;
+    if (!v->inited) viz_fft_init(v);
     if (shm->magic == AUDIO_VIZ_MAGIC && shm->active_source != AUDIO_SRC_NONE && shm->active_source != AUDIO_SRC_SPEAKER) {
         if (now_ms >= shm->updated_ms && (now_ms - shm->updated_ms) < 400) {
             return;
         }
     }
 
+    uint32_t stride = (rate == 48000u) ? 2u : 1u;
+    uint32_t eff_rate = rate / stride;
+    viz_fft_update_bins(v, eff_rate);
+
     double energy = 0.0;
-    uint8_t bands[AUDIO_VIZ_NUM_BANDS];
-    memset(bands, 0, sizeof(bands));
+    float tmp[VIZ_FFT_N];
+    int n_take = 0;
     for (uint32_t i = 0; i < frames; i++) {
-        double m = ((double)stereo[i * 2] + (double)stereo[i * 2 + 1]) * 0.5 / 32768.0;
-        energy += m * m;
+        float m = ((float)stereo[i * 2] + (float)stereo[i * 2 + 1]) * (0.5f / 32768.0f);
+        energy += (double)m * (double)m;
+        if ((i % stride) == 0u) {
+            if (n_take < VIZ_FFT_N) {
+                tmp[n_take++] = m;
+            } else {
+                memmove(tmp, tmp + 1, (VIZ_FFT_N - 1) * sizeof(float));
+                tmp[VIZ_FFT_N - 1] = m;
+            }
+        }
     }
-    double rms = sqrt(energy / (double)frames);
-    int level = (int)(rms * 650.0);
+    if (n_take > 0) {
+        if (n_take >= VIZ_FFT_N) {
+            memcpy(v->sample_ring, tmp, sizeof(v->sample_ring));
+            v->ring_have = VIZ_FFT_N;
+        } else {
+            memmove(v->sample_ring, v->sample_ring + n_take, (size_t)(VIZ_FFT_N - n_take) * sizeof(float));
+            memcpy(v->sample_ring + (VIZ_FFT_N - n_take), tmp, (size_t)n_take * sizeof(float));
+            v->ring_have += n_take;
+            if (v->ring_have > VIZ_FFT_N) v->ring_have = VIZ_FFT_N;
+        }
+    }
+
+    float rms = sqrtf((float)(energy / (double)frames));
+    int level = (int)(rms * 650.0f);
     if (level > 255) level = 255;
 
-    if (level > 4) {
-        double prev = 0.0;
-        for (int b = 0; b < AUDIO_VIZ_NUM_BANDS; b++) {
-            uint32_t s0 = ((uint32_t)b * frames) / AUDIO_VIZ_NUM_BANDS;
-            uint32_t s1 = ((uint32_t)(b + 1) * frames) / AUDIO_VIZ_NUM_BANDS;
-            double bsum = 0.0;
-            for (uint32_t i = s0; i < s1; i++) {
-                double m = ((double)stereo[i * 2] + (double)stereo[i * 2 + 1]) * 0.5 / 32768.0;
-                double diff = m - prev * 0.5;
-                prev = m;
-                bsum += diff * diff;
-            }
-            double br = s1 > s0 ? sqrt(bsum / (double)(s1 - s0)) : 0.0;
-            int val = (int)(br * 720.0);
-            if (val > 255) val = 255;
-            bands[b] = (uint8_t)val;
+    if (level > 4 && v->ring_have >= VIZ_FFT_N) {
+        if (now_ms >= v->last_push_ms && (now_ms - v->last_push_ms) < 25) {
+            return;
         }
+        v->last_push_ms = now_ms;
+
+        v->agc_env = fmaxf(rms, v->agc_env * 0.985f);
+        if (v->agc_env < 0.012f) v->agc_env = 0.012f;
+        float gain = 0.24f / v->agc_env;
+        if (gain < 1.0f) gain = 1.0f;
+        if (gain > 18.0f) gain = 18.0f;
+
+        for (int i = 0; i < VIZ_FFT_N; i++) {
+            v->re[v->bitrev[i]] = v->sample_ring[i] * gain * v->hann[i];
+            v->im[i] = 0.0f;
+        }
+        for (int len = 2; len <= VIZ_FFT_N; len <<= 1) {
+            int half = len >> 1;
+            int step = VIZ_FFT_N / len;
+            for (int i = 0; i < VIZ_FFT_N; i += len) {
+                for (int j = 0; j < half; j++) {
+                    float wr = v->cos_tab[j * step];
+                    float wi = v->sin_tab[j * step];
+                    int a = i + j, b = i + j + half;
+                    float tr = wr * v->re[b] - wi * v->im[b];
+                    float ti = wr * v->im[b] + wi * v->re[b];
+                    v->re[b] = v->re[a] - tr;
+                    v->im[b] = v->im[a] - ti;
+                    v->re[a] += tr;
+                    v->im[a] += ti;
+                }
+            }
+        }
+
+        uint8_t bands[AUDIO_VIZ_NUM_BANDS];
+        for (int band = 0; band < AUDIO_VIZ_NUM_BANDS; band++) {
+            float peak = 0.0f;
+            int lo = v->bin_lo[band], hi = v->bin_hi[band];
+            for (int b = lo; b < hi; b++) {
+                float mag = sqrtf(v->re[b] * v->re[b] + v->im[b] * v->im[b]);
+                if (mag > peak) peak = mag;
+            }
+            peak /= (float)(VIZ_FFT_N / 4);
+            float db = 20.0f * log10f(peak + 1e-6f);
+            float val = (db + 52.0f) / 48.0f;
+            if (val < 0.0f) val = 0.0f;
+            if (val > 1.0f) val = 1.0f;
+            if (val > v->smooth_bands[band]) {
+                v->smooth_bands[band] = v->smooth_bands[band] * 0.22f + val * 0.78f;
+            } else {
+                v->smooth_bands[band] = v->smooth_bands[band] * 0.62f + val * 0.38f;
+            }
+            int iv = (int)(v->smooth_bands[band] * 255.0f + 0.5f);
+            if (iv < 0) iv = 0;
+            if (iv > 255) iv = 255;
+            bands[band] = (uint8_t)iv;
+        }
+
         uint32_t seq = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+        if (seq & 1u) seq++;
         __atomic_store_n(&shm->seq, seq + 1u, __ATOMIC_RELEASE);
         shm->magic = AUDIO_VIZ_MAGIC;
         shm->version = 1;
@@ -598,14 +722,18 @@ static void update_viz_shm(AudioVizShm *shm, const int16_t *stereo, uint32_t fra
         memcpy(shm->bands, bands, AUDIO_VIZ_NUM_BANDS);
         shm->peak_rms = (uint8_t)level;
         __atomic_store_n(&shm->seq, seq + 2u, __ATOMIC_RELEASE);
-    } else if (shm->magic == AUDIO_VIZ_MAGIC && shm->active_source == AUDIO_SRC_SPEAKER) {
-        uint32_t seq = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
-        __atomic_store_n(&shm->seq, seq + 1u, __ATOMIC_RELEASE);
-        shm->active_source = AUDIO_SRC_NONE;
-        shm->updated_ms = now_ms;
-        memset(shm->bands, 0, AUDIO_VIZ_NUM_BANDS);
-        shm->peak_rms = 0;
-        __atomic_store_n(&shm->seq, seq + 2u, __ATOMIC_RELEASE);
+    } else if (level <= 4) {
+        for (int b = 0; b < AUDIO_VIZ_NUM_BANDS; b++) v->smooth_bands[b] *= 0.7f;
+        if (shm->magic == AUDIO_VIZ_MAGIC && shm->active_source == AUDIO_SRC_SPEAKER) {
+            uint32_t seq = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+            if (seq & 1u) seq++;
+            __atomic_store_n(&shm->seq, seq + 1u, __ATOMIC_RELEASE);
+            shm->active_source = AUDIO_SRC_NONE;
+            shm->updated_ms = now_ms;
+            memset(shm->bands, 0, AUDIO_VIZ_NUM_BANDS);
+            shm->peak_rms = 0;
+            __atomic_store_n(&shm->seq, seq + 2u, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -636,6 +764,8 @@ static void *spk_loopback_thread(void *arg) {
     int16_t *tmp = malloc(buf_bytes);
     if (!tmp) return NULL;
     AudioVizShm *shm = open_viz_shm();
+    VizFftState viz;
+    viz_fft_init(&viz);
 
     struct pcm *pcm = NULL;
     uint32_t hw_rate = ss->rate;
@@ -691,7 +821,7 @@ static void *spk_loopback_thread(void *arg) {
             continue;
         }
         uint64_t now = mono_ms();
-        update_viz_shm(shm, tmp, hw_frames, hw_rate, now);
+        update_viz_shm(&viz, shm, tmp, hw_frames, hw_rate, now);
         pthread_mutex_lock(&ss->mu);
         if (decim == 3u) {
             for (uint32_t i = 0; i < ss->cap_frames; i++) {
