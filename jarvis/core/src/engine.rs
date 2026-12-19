@@ -82,6 +82,22 @@ const AUDIO_VIZ_MAGIC: u32 = 0x5956_495A;
 const SPEAKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const SPEAKER_MUSIC_HOLD: Duration = Duration::from_millis(1500);
 const WAKE_REJECT_LOG_COOLDOWN: Duration = Duration::from_secs(3);
+const CMD_SPOT_IDLE_HOLD: Duration = Duration::from_secs(3);
+const CMD_SPOT_WAKE_PEAK: f64 = 220.0;
+const CMD_SPOT_PREROLL_SAMPLES: usize = RATE / 4;
+
+fn should_feed_cmd_spotter(
+    always_spot: bool,
+    idle_allowed: bool,
+    sound_until: Option<Instant>,
+    now: Instant,
+) -> bool {
+    always_spot || (idle_allowed && sound_until.is_some_and(|until| now < until))
+}
+
+pub(crate) fn is_speaker_audio_active_now() -> bool {
+    std::fs::read(AUDIO_VIZ_SHM_PATH).is_ok_and(|raw| parse_audio_viz_active(&raw, monotonic_ms()))
+}
 
 fn monotonic_ms() -> u64 {
     let mut ts = libc::timespec {
@@ -128,8 +144,9 @@ impl SpeakerActivityTracker {
                 .is_none_or(|t| now.saturating_duration_since(t) >= SPEAKER_POLL_INTERVAL)
         {
             self.last_poll = Some(now);
-            let active = std::fs::read(AUDIO_VIZ_SHM_PATH)
-                .is_ok_and(|raw| parse_audio_viz_active(&raw, monotonic_ms()));
+            let active = is_speaker_audio_active_now()
+                || std::path::Path::new("/data/local/tmp/video_tv.active").exists()
+                || std::path::Path::new("/data/local/tmp/gaming.active").exists();
             self.raw_active = active;
             if active {
                 self.last_active = Some(now);
@@ -1510,6 +1527,8 @@ impl Engine {
                 let mut gate = BargeGate::default();
                 let mut speaker_activity = SpeakerActivityTracker::default();
                 let mut last_rej_log: Option<Instant> = None;
+                let mut cmd_spot_sound_until: Option<Instant> = None;
+                let mut cmd_spot_was_idle = true;
                 for raw in rx {
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
@@ -1551,26 +1570,46 @@ impl Engine {
                     if busy || live.is_some() {
                         e.leds.hear(peak(&raw) / 9000.0);
                     }
+                    let now_mic = Instant::now();
+                    if heard || peak(&raw) >= CMD_SPOT_WAKE_PEAK {
+                        cmd_spot_sound_until = Some(now_mic + CMD_SPOT_IDLE_HOLD);
+                    }
                     if let Some(c) = e.cmds.get() {
                         let offline_home = e.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
-                        if busy
+                        let always_spot = busy
                             || live.is_some()
                             || e.music_playing()
                             || e.music.paused_recently()
                             || e.station_media_playing()
                             || e.station_media_paused()
-                            || (e.store.wake_enabled() && e.host.wake_access_active.load(Ordering::Acquire))
-                            || offline_home
                             || e.timers.is_ringing()
-                            || e.saying.load(Ordering::Relaxed)
-                        {
+                            || e.saying.load(Ordering::Relaxed);
+                        let idle_allowed = offline_home
+                            || (e.store.wake_enabled() && e.host.wake_access_active.load(Ordering::Acquire));
+                        if should_feed_cmd_spotter(always_spot, idle_allowed, cmd_spot_sound_until, now_mic) {
                             let quiet_music = !busy && live.is_none() && (e.music_playing() || e.station_media_playing());
+                            if cmd_spot_was_idle {
+                                let preroll: Vec<i16> = {
+                                    let st = e.st.lock().unwrap();
+                                    let end = st.ring.len().saturating_sub(raw.len());
+                                    let start = end.saturating_sub(CMD_SPOT_PREROLL_SAMPLES);
+                                    st.ring.range(start..end).copied().collect()
+                                };
+                                if !preroll.is_empty() {
+                                    match spot_feed_input(&preroll, e.store.mic_gain_db(), quiet_music) {
+                                        Some(pcm) => c.feed(&pcm),
+                                        None => c.feed(&preroll),
+                                    }
+                                }
+                                cmd_spot_was_idle = false;
+                            }
                             match spot_feed_input(&raw, e.store.mic_gain_db(), quiet_music) {
                                 Some(pcm) => c.feed(&pcm),
                                 None => c.feed(&raw),
                             }
                         } else {
                             c.idle();
+                            cmd_spot_was_idle = true;
                         }
                     }
                     if e.reset_wake.swap(false, Ordering::Relaxed) {
@@ -1597,7 +1636,6 @@ impl Engine {
                         }
                     }
                     let ready = e.listener.ready.load(Ordering::Relaxed);
-                    let now_mic = Instant::now();
                     let music_guard = e.music_playing() || e.player.playing() || speaker_activity.is_active(now_mic);
                     let hit = if ready && enabled {
                         det.feed_with_music(&raw, music_guard)
@@ -2005,9 +2043,10 @@ impl Engine {
                 if !self.music_playing() && !self.music.paused_recently() && crate::web::station::is_available() {
                     let spotify_on = std::path::Path::new("/data/local/tmp/spotify_tv.active").exists() || self.station_media_paused();
                     let video_on = std::path::Path::new("/data/local/tmp/video_tv.active").exists();
-                    let payload = if video_on && !spotify_on && matches!(op, "pause" | "resume") {
+                    let airplay_on = std::path::Path::new("/data/local/tmp/airplay.active").exists();
+                    let payload = if (video_on || airplay_on) && !spotify_on && matches!(op, "pause" | "resume") {
                         serde_json::json!({"action": "remote", "op": "key", "key": "play_pause"})
-                    } else if video_on && !spotify_on && matches!(op, "next" | "prev") {
+                    } else if (video_on || airplay_on) && !spotify_on && matches!(op, "next" | "prev") {
                         serde_json::json!({"action": "remote", "op": "key", "key": op})
                     } else {
                         let sop = match op {
@@ -2141,6 +2180,32 @@ impl Engine {
                 log::info!("Джарвис: «{phrase}» — громкость колонки (встроенный распознаватель)");
                 crate::speakervol::note_step(dir);
                 self.apply_volume_step(dir);
+            }
+            SpotAction::StationTv(on) => {
+                if !crate::web::station::is_available() {
+                    return;
+                }
+                let op = if on { "power_on" } else { "standby" };
+                let ok_sound = if on { crate::sounds::Sound::TurnOn } else { crate::sounds::Sound::TurnOff };
+                let me = self.clone();
+                let phrase_owned = phrase.to_owned();
+                self.rt.spawn(async move {
+                    match crate::web::station::call_action(serde_json::json!({"action": "cec", "op": op})).await {
+                        Ok(answer) => {
+                            log::info!("Джарвис: «{phrase_owned}» → Станция Макс / ТВ {op} (встроенный распознаватель)");
+                            me.journal.note("Станция Макс", &phrase_owned, &answer);
+                            if !me.talking() {
+                                let sm = me.clone();
+                                let _ = tokio::task::spawn_blocking(move || sm.play_sound(ok_sound)).await;
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("команды: Станция Макс «{phrase_owned}» (ТВ {op}): {err}");
+                            me.leds.flash_error();
+                            me.journal.note("Станция Макс", &phrase_owned, &err);
+                        }
+                    }
+                });
             }
             SpotAction::HomeCommand(cmd) => {
                 if let Some(matched) = self.match_ha_phrase(cmd) {
@@ -5324,6 +5389,7 @@ enum SpotAction {
     MusicTransport(&'static str),
     SpeakerVolume(i64),
     HomeCommand(&'static str),
+    StationTv(bool),
     /// Команда Bluetooth сразу после слова: выполняем сами, не дожидаясь модели.
     Bluetooth(bool),
 }
@@ -5393,6 +5459,12 @@ fn classify_spot_command_with(
             }
             if has("выключи свет") {
                 return SpotAction::HomeCommand("выключи свет");
+            }
+            if has("включи телевизор") {
+                return SpotAction::StationTv(true);
+            }
+            if has("выключи телевизор") {
+                return SpotAction::StationTv(false);
             }
         }
         // «громче/тише» без слова — и при музыке, и без неё
@@ -6081,11 +6153,26 @@ mod tests {
         // Офлайн-режим умного дома
         assert_eq!(classify_spot_command_with("включи свет", false, false, false, false, true), SpotAction::HomeCommand("включи свет"));
         assert_eq!(classify_spot_command_with("выключи свет", false, false, true, false, true), SpotAction::HomeCommand("выключи свет"));
+        assert_eq!(classify_spot_command_with("включи телевизор", false, false, false, false, true), SpotAction::StationTv(true));
+        assert_eq!(classify_spot_command_with("выключи телевизор", false, false, true, false, true), SpotAction::StationTv(false));
+        assert_eq!(classify_spot_command_with("включи телевизор", false, false, false, false, false), SpotAction::Ignore);
+        assert_eq!(classify_spot_command_with("включи телевизор", true, false, false, false, true), SpotAction::Ignore);
         // во время разговора («Джарвис, выключи свет») встроенный распознаватель не вмешивается
         assert_eq!(classify_spot_command_with("выключи свет", true, false, false, false, true), SpotAction::Ignore);
         assert_eq!(classify_spot_command("включи блютуз", true, false, false), SpotAction::Bluetooth(true));
         assert_eq!(classify_spot_command("выключи блютуз", true, true, false), SpotAction::Bluetooth(false));
         assert_eq!(classify_spot_command("включи блютуз", false, false, false), SpotAction::Ignore);
+    }
+
+    #[test]
+    fn cmd_spotter_idle_gate_respects_always_spot_and_hold_window() {
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert!(super::should_feed_cmd_spotter(true, false, None, now));
+        assert!(!super::should_feed_cmd_spotter(false, false, Some(now + ms(1000)), now));
+        assert!(!super::should_feed_cmd_spotter(false, true, None, now));
+        assert!(!super::should_feed_cmd_spotter(false, true, Some(now), now));
+        assert!(super::should_feed_cmd_spotter(false, true, Some(now + ms(1)), now));
     }
 
     #[test]

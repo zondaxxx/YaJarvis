@@ -745,13 +745,15 @@ fn android_external_media_playing() -> bool {
     Path::new("/data/local/tmp/spotify_tv.active").exists()
         || Path::new("/data/local/tmp/video_tv.active").exists()
         || Path::new("/data/local/tmp/airplay.active").exists()
+        || Path::new("/data/local/tmp/ytmusic.active").exists()
+        || crate::engine::is_speaker_audio_active_now()
 }
 
 pub(crate) fn android_duck_target(cur: i64) -> Option<i64> {
-    if cur <= 4 {
+    if cur <= 3 {
         return None;
     }
-    let ducked = (cur * 30 / 100).max(2);
+    let ducked = (cur * 20 / 100).max(1);
     (ducked < cur).then_some(ducked)
 }
 
@@ -1678,10 +1680,11 @@ mod voice_step_tests {
 
     #[test]
     fn computes_android_duck_target_safely() {
-        assert_eq!(android_duck_target(54), Some(16));
-        assert_eq!(android_duck_target(18), Some(5));
-        assert_eq!(android_duck_target(7), Some(2));
-        assert_eq!(android_duck_target(4), None);
+        assert_eq!(android_duck_target(54), Some(10));
+        assert_eq!(android_duck_target(18), Some(3));
+        assert_eq!(android_duck_target(7), Some(1));
+        assert_eq!(android_duck_target(4), Some(1));
+        assert_eq!(android_duck_target(3), None);
         assert_eq!(android_duck_target(2), None);
         assert_eq!(android_duck_target(0), None);
     }
