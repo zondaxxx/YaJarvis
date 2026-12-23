@@ -431,7 +431,16 @@ impl Tools {
         self.service("yandexhome", "yandexhome", json!({"op": op, "args": args, "token": token, "room": self.room(), "alice": alice}), timeout).await
     }
 
-    async fn vendor(&self, ch: &str, op: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+    async fn vendor(&self, ch: &str, op: &str, mut args: Value, timeout: Duration) -> Result<Value, String> {
+        if ch == "homeassistant"
+            && let Some(orig) = args.get("entity_id").and_then(Value::as_str).map(str::to_owned)
+        {
+            let fixed = normalize_ha_entity_id(&orig);
+            if fixed != orig {
+                log::info!("home_assistant: исправлен entity_id {orig} → {fixed}");
+                args["entity_id"] = Value::String(fixed);
+            }
+        }
         let mut p = json!({"op": op, "args": args, "room": self.room()});
         if ch == "homeassistant" {
             p["config"] = self.store.with(|s| s.home_assistant.clone());
@@ -2186,4 +2195,39 @@ pub(crate) fn normalize_schedule_args(args: &mut Value, user_text: Option<&str>)
         return true;
     }
     false
+}
+
+/// Нормализует кириллические омоглифы, которые LLM иногда вставляет в латинский entity_id.
+fn normalize_ha_entity_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| match c {
+            'а' | 'А' => 'a',
+            'в' | 'В' => 'b',
+            'с' | 'С' => 'c',
+            'е' | 'Е' => 'e',
+            'н' | 'Н' => 'h',
+            'і' | 'І' => 'i',
+            'к' | 'К' => 'k',
+            'м' | 'М' => 'm',
+            'о' | 'О' => 'o',
+            'р' | 'Р' => 'p',
+            'т' | 'Т' => 't',
+            'х' | 'Х' => 'x',
+            'у' | 'У' => 'y',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod ha_norm_tests {
+    use super::normalize_ha_entity_id;
+
+    #[test]
+    fn normalizes_cyrillic_homoglyphs_in_ha_entity_id() {
+        assert_eq!(normalize_ha_entity_id("light.komnata_podsvetка"), "light.komnata_podsvetka");
+        assert_eq!(normalize_ha_entity_id("Light.Коmnаtа_Сeiling"), "light.komnata_ceiling");
+        assert_eq!(normalize_ha_entity_id("light.komnata_podsvetka"), "light.komnata_podsvetka");
+    }
 }

@@ -307,6 +307,75 @@ impl AmbientNoise {
     }
 }
 
+/// Адаптивное выравнивание громкости речи (AGC) с шумовым порогом и мягким лимитером.
+/// Подтягивает тихую речь с расстояния (до +10 дБ), не поднимает тишину/фон и не допускает клиппинга вблизи.
+pub struct SpeechAgc {
+    noise_floor: f32,
+    gain: f32,
+}
+
+impl Default for SpeechAgc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeechAgc {
+    pub fn new() -> Self {
+        Self {
+            noise_floor: 25.0,
+            gain: 1.0,
+        }
+    }
+
+    pub fn process(&mut self, pcm: &mut [i16]) {
+        if pcm.is_empty() {
+            return;
+        }
+        const TARGET_RMS: f32 = 2600.0;
+        const MIN_GAIN: f32 = 0.5;
+        const MAX_GAIN: f32 = 3.16; // ~ +10 dB
+        const PEAK_CEIL: f32 = 26000.0;
+
+        let mut sum_sq = 0.0f64;
+        let mut frame_peak = 0.0f32;
+        for &s in pcm.iter() {
+            let x = s as f32;
+            sum_sq += (x as f64) * (x as f64);
+            let a = x.abs();
+            if a > frame_peak {
+                frame_peak = a;
+            }
+        }
+        let frame_rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
+        let gate = (self.noise_floor * 2.5).max(80.0);
+
+        let safe_cap = if frame_peak > 1.0 {
+            (PEAK_CEIL / frame_peak).max(MIN_GAIN)
+        } else {
+            MAX_GAIN
+        };
+        let next_gain = if frame_rms <= gate {
+            self.noise_floor = (self.noise_floor * 0.95 + frame_rms * 0.05).clamp(8.0, 600.0);
+            (self.gain + (1.0 - self.gain) * 0.04).min(safe_cap)
+        } else {
+            let mut desired = (TARGET_RMS / frame_rms).clamp(MIN_GAIN, MAX_GAIN);
+            desired = desired.min(safe_cap).clamp(MIN_GAIN, MAX_GAIN);
+            let alpha = if desired < self.gain { 0.35 } else { 0.08 };
+            (self.gain + (desired - self.gain) * alpha).min(safe_cap)
+        };
+
+        let n = pcm.len() as f32;
+        let start_gain = self.gain.min(safe_cap);
+        let delta = next_gain - start_gain;
+        for (i, v) in pcm.iter_mut().enumerate() {
+            let g = start_gain + delta * ((i as f32 + 1.0) / n);
+            *v = soft_clip_f32(*v as f32 * g);
+        }
+        self.gain = next_gain;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +453,46 @@ mod tests {
             noisy.observe(&[1500i16; 1600]); // -26.8 dBFS
         }
         assert!((noisy.gain_factor() - 1.35).abs() < 1e-9);
+    }
+
+    #[test]
+    fn speech_agc_lifts_quiet_speech_protects_loud_peaks_and_ignores_silence() {
+        let rms = |buf: &[i16]| -> f64 {
+            let s: f64 = buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            (s / buf.len() as f64).sqrt()
+        };
+        let mut agc = SpeechAgc::new();
+
+        // Silence/room hum stays near original level (no noise pumping)
+        let mut last_silence = vec![0i16; 160];
+        for _ in 0..40 {
+            let mut frame: Vec<i16> = (0..160).map(|i| if i % 2 == 0 { 20 } else { -20 }).collect();
+            agc.process(&mut frame);
+            last_silence = frame;
+        }
+        assert!(rms(&last_silence) <= 28.0, "silence rms pumped: {}", rms(&last_silence));
+
+        // Quiet distant speech (amp 450, rms ~318) gets lifted > 2x
+        let mut last_quiet = vec![0i16; 160];
+        for f in 0..40 {
+            let mut frame: Vec<i16> = (0..160)
+                .map(|i| (((f * 160 + i) as f64 * std::f64::consts::TAU * 300.0 / 16000.0).sin() * 450.0) as i16)
+                .collect();
+            agc.process(&mut frame);
+            last_quiet = frame;
+        }
+        let quiet_rms = rms(&last_quiet);
+        assert!(quiet_rms > 800.0, "quiet speech not lifted enough: {quiet_rms}");
+
+        // Loud close speech (amp 28000) stays safely limited without clipping
+        let mut peak_loud = 0u16;
+        for f in 0..10 {
+            let mut frame: Vec<i16> = (0..160)
+                .map(|i| (((f * 160 + i) as f64 * std::f64::consts::TAU * 300.0 / 16000.0).sin() * 28000.0) as i16)
+                .collect();
+            agc.process(&mut frame);
+            peak_loud = peak_loud.max(frame.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0));
+        }
+        assert!(peak_loud <= 30500, "loud speech clipped: {peak_loud}");
     }
 }

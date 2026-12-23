@@ -490,7 +490,7 @@ fn handoff_initial_audio(
     } else {
         let before = match engine {
             "chatgpt" | "classic" => preroll.len().saturating_sub(RATE / 4),
-            "gemini" => preroll.len().saturating_sub(RATE * 4 / 5),
+            "gemini" => preroll.len().saturating_sub(RATE * 9 / 20),
             _ => 0,
         };
         &preroll[before..]
@@ -6033,7 +6033,7 @@ mod tests {
 
         for (engine, expected_preroll) in [
             ("chatgpt", super::RATE / 4),
-            ("gemini", super::RATE * 4 / 5),
+            ("gemini", super::RATE * 9 / 20),
             ("openai", preroll.len()),
         ] {
             let mut st = super::St {

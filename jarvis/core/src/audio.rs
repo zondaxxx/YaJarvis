@@ -1,7 +1,7 @@
 //! Звук колонки: микрофон — обработанный канал vqe_0 (эхо- и шумоподавление Яндекса) через наш
 //! vqe_tap.so в maind; динамик — aplay в тот же ALSA-микшер, что и у Алисы.
 
-use jarvis_dsp::audio::{Limiter, OUT_RATE, Upsampler, gain_pcm};
+use jarvis_dsp::audio::{Limiter, OUT_RATE, SpeechAgc, Upsampler, gain_pcm};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -31,6 +31,7 @@ pub struct Mic {
     next: AtomicU64,
     seen: AtomicU64,
     muted: AtomicBool,
+    agc: Mutex<SpeechAgc>,
     /// Общее усиление (дБ) для всех подписчиков: слово, ИИ, записи для обучения.
     pub gain_db: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -43,6 +44,7 @@ impl Mic {
             next: AtomicU64::new(0),
             seen: AtomicU64::new(0),
             muted: AtomicBool::new(false),
+            agc: Mutex::new(SpeechAgc::new()),
             gain_db,
         })
     }
@@ -135,6 +137,7 @@ impl Mic {
             pcm.fill(0);
         } else {
             gain_pcm(&mut pcm, (self.gain_db)());
+            self.agc.lock().unwrap().process(&mut pcm);
         }
         let f: Frame = pcm.into();
         self.seen.store(now_ms(), Ordering::Relaxed);
@@ -214,9 +217,9 @@ struct Playing {
 }
 
 /// Живой голос (разговор) отстаёт больше этого: тихие куски выкидываем, пока не догоним.
-const LIVE_LAG_MAX: f64 = 0.45;
+const LIVE_LAG_MAX: f64 = 1.80;
 /// Отставание опустилось до этого — считаем, что догнали.
-const LIVE_LAG_OK: f64 = 0.2;
+const LIVE_LAG_OK: f64 = 0.90;
 
 /// Плеер: один ответ = один процесс вывода. Стоп — SIGINT: aplay сам корректно отцепляется от dmix.
 pub struct Player {
