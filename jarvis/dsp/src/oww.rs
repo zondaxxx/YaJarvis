@@ -18,8 +18,8 @@ pub const MUSIC_WAKE_MIN_PROB: f32 = 0.90;
 const MUSIC_CONFIRM_MIN_PROB: f32 = 0.62;
 const MUSIC_PEAK_CONFIRM_PROB: f32 = 0.97;
 const MUSIC_PEAK_CONFIRM_FLOOR: f32 = 0.42;
-const QUIET_SINGLE_SPIKE_MAX: f32 = 0.85;
-const QUIET_CONFIRM_MIN_PROB: f32 = 0.25;
+const QUIET_SINGLE_SPIKE_MAX: f32 = 0.985;
+const QUIET_CONFIRM_MIN_PROB: f32 = 0.35;
 
 /// После каких свёрток (1-based) пулинг (время×мелы).
 fn pool_after(i: usize) -> Option<(usize, usize)> {
@@ -938,9 +938,25 @@ mod tests {
             assert!(!oww.head.detect_with_music(0.0, 7, false));
         }
 
-        // Quiet mode: sustained 0.70 -> 0.35 fires.
+        // Quiet mode: sustained 0.70 -> 0.40 fires.
         assert!(!oww.head.detect_with_music(0.70, 7, false));
-        assert!(oww.head.detect_with_music(0.35, 7, false));
+        assert!(oww.head.detect_with_music(0.40, 7, false));
         assert!((oww.wake_prob() - 0.70).abs() < 1e-6);
+        for _ in 0..21 {
+            assert!(!oww.head.detect_with_music(0.0, 5, false));
+        }
+
+        // Quiet mode at sens=5: high single-frame speech pop 0.94 -> 0.05 is rejected.
+        assert!(!oww.head.detect_with_music(0.94, 5, false));
+        assert!(!oww.head.detect_with_music(0.05, 5, false));
+        assert!(oww.head.take_rejected().is_some());
+        for _ in 0..4 {
+            assert!(!oww.head.detect_with_music(0.0, 5, false));
+        }
+
+        // Quiet mode at sens=5: sustained wake 0.94 -> 0.40 fires.
+        assert!(!oww.head.detect_with_music(0.94, 5, false));
+        assert!(oww.head.detect_with_music(0.40, 5, false));
+        assert!((oww.wake_prob() - 0.94).abs() < 1e-6);
     }
 }
