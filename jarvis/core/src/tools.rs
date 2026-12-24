@@ -414,7 +414,7 @@ impl Tools {
         self.store.with(|s| s.use_home(ch))
     }
 
-    fn ready(&self, ch: &str) -> bool {
+    pub(crate) fn ready(&self, ch: &str) -> bool {
         let cap = match ch {
             "homeassistant" | "xiaomi" | "smartlife" => ch,
             _ => return false,

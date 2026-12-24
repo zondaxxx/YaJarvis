@@ -184,6 +184,31 @@ pub async fn action(State(app): State<super::App>, Json(body): Json<Value>) -> R
     reply(code, val)
 }
 
+pub fn flash_matrix_banner(text: &str, ring_hex: &str, secs: u64) {
+    if !is_available() {
+        return;
+    }
+    let clean = text.replace(['\r', '\n', '\0'], " ");
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().saturating_add(secs.clamp(1, 30)))
+        .unwrap_or(0);
+    if exp == 0 {
+        return;
+    }
+    let hex = ring_hex.trim().trim_start_matches('#');
+    let body = format!("{exp}\n{clean}\nring={hex}\n");
+    let tmp = "/data/local/tmp/led-banner.txt.tmp";
+    let dst = "/data/local/tmp/led-banner.txt";
+    if std::fs::write(tmp, body).is_ok() {
+        let _ = std::fs::rename(tmp, dst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

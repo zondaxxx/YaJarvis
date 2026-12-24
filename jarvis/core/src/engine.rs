@@ -2385,6 +2385,11 @@ impl Engine {
                 } else if let Some(r) = self.rt.block_on(self.tools.fast_smart_home(cmd)) {
                     log::info!("Джарвис: «{phrase}» → {}: {} (встроенный распознаватель)", r.route, r.answer);
                     self.journal.note(r.route, phrase, &r.answer);
+                    if r.ok {
+                        if let Some((label, color)) = home_banner_for(cmd) {
+                            crate::web::station::flash_matrix_banner(label, color, 3);
+                        }
+                    }
                     if r.ok && r.silent {
                         self.iot_earcon(cmd, true);
                     } else if !r.ok {
@@ -4035,6 +4040,7 @@ impl Engine {
                                 || crate::bluetooth::parse_bt_command(&command).is_some()
                                 || is_local_vol
                                 || (crate::web::station::is_available() && fastcmd::parse_station_fast(&command).is_some())
+                                || (self.tools.ready("homeassistant") && fastcmd::home_command_local(&command).is_some())
                                 || (local_timers && self.timers.matches_voice(&command, &self.store.now()))));
                     if should_pre_mute {
                         if !pre_muted {
@@ -5642,6 +5648,20 @@ fn spot_feed_input(raw: &[i16], gain_db: i64, quiet_music: bool) -> Option<Vec<i
 
 /// Классифицирует фразу локального command spotter (для тестов совместимости без звонящего таймера).
 #[cfg_attr(not(test), allow(dead_code))]
+fn home_banner_for(cmd: &str) -> Option<(&'static str, &'static str)> {
+    match cmd {
+        "включи свет" => Some(("СВЕТ ВКЛ", "ffd166")),
+        "выключи свет" => Some(("СВЕТ ВЫКЛ", "38bdf8")),
+        "включи подсветку" => Some(("ПОДСВЕТКА ВКЛ", "ffd166")),
+        "выключи подсветку" => Some(("ПОДСВЕТКА ВЫКЛ", "38bdf8")),
+        "включи лампу" | "включи лампочку" => Some(("ЛАМПА ВКЛ", "ffd166")),
+        "выключи лампу" | "выключи лампочку" => Some(("ЛАМПА ВЫКЛ", "38bdf8")),
+        "включи чайник" => Some(("ЧАЙНИК ВКЛ", "ffd166")),
+        "выключи чайник" => Some(("ЧАЙНИК ВЫКЛ", "38bdf8")),
+        _ => None,
+    }
+}
+
 fn classify_spot_command(
     phrase: &str,
     talking: bool,
@@ -5688,6 +5708,30 @@ fn classify_spot_command_with(
             }
             if has("выключи свет") {
                 return SpotAction::HomeCommand("выключи свет");
+            }
+            if has("включи подсветку") {
+                return SpotAction::HomeCommand("включи подсветку");
+            }
+            if has("выключи подсветку") {
+                return SpotAction::HomeCommand("выключи подсветку");
+            }
+            if has("включи лампочку") {
+                return SpotAction::HomeCommand("включи лампочку");
+            }
+            if has("выключи лампочку") {
+                return SpotAction::HomeCommand("выключи лампочку");
+            }
+            if has("включи лампу") {
+                return SpotAction::HomeCommand("включи лампу");
+            }
+            if has("выключи лампу") {
+                return SpotAction::HomeCommand("выключи лампу");
+            }
+            if has("включи чайник") {
+                return SpotAction::HomeCommand("включи чайник");
+            }
+            if has("выключи чайник") {
+                return SpotAction::HomeCommand("выключи чайник");
             }
             if has("включи телевизор") {
                 return SpotAction::StationTv(true);
@@ -6382,6 +6426,20 @@ mod tests {
         // Офлайн-режим умного дома
         assert_eq!(classify_spot_command_with("включи свет", false, false, false, false, true), SpotAction::HomeCommand("включи свет"));
         assert_eq!(classify_spot_command_with("выключи свет", false, false, true, false, true), SpotAction::HomeCommand("выключи свет"));
+        for cmd in [
+            "включи подсветку",
+            "выключи подсветку",
+            "включи лампу",
+            "выключи лампу",
+            "включи лампочку",
+            "выключи лампочку",
+            "включи чайник",
+            "выключи чайник",
+        ] {
+            assert_eq!(classify_spot_command_with(cmd, false, false, false, false, true), SpotAction::HomeCommand(cmd));
+            assert_eq!(classify_spot_command_with(cmd, false, false, false, false, false), SpotAction::Ignore);
+            assert_eq!(classify_spot_command_with(cmd, true, false, false, false, true), SpotAction::Ignore);
+        }
         assert_eq!(classify_spot_command_with("включи телевизор", false, false, false, false, true), SpotAction::StationTv(true));
         assert_eq!(classify_spot_command_with("выключи телевизор", false, false, true, false, true), SpotAction::StationTv(false));
         assert_eq!(classify_spot_command_with("включи телевизор", false, false, false, false, false), SpotAction::Ignore);
