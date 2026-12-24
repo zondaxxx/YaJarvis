@@ -131,6 +131,11 @@ impl Dialog {
         self.close_after_reply.store(true, Ordering::SeqCst);
     }
 
+    pub fn request_close_after_farewell(&self) {
+        self.close_after_reply.store(true, Ordering::SeqCst);
+        self.followups_blocked.store(true, Ordering::Release);
+    }
+
     pub fn close_after_reply_requested(&self) -> bool {
         self.close_after_reply.load(Ordering::SeqCst)
     }

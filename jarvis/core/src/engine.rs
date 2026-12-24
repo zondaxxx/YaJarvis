@@ -3563,6 +3563,7 @@ impl Engine {
         let mut ready_at = Instant::now();
         let mut last_voice: Option<Instant> = None;
         let mut close_armed_at: Option<Instant> = None;
+        let mut close_after_farewell = false;
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let stop_session_flag = Arc::new(AtomicBool::new(false));
         let active_session: Arc<Mutex<Option<std::sync::Weak<dyn Session>>>> = Arc::default();
@@ -3916,8 +3917,13 @@ impl Engine {
                     || (!speaking && armed.elapsed() >= Duration::from_secs(8))
                     || armed.elapsed() >= Duration::from_secs(20)
                 {
-                    log::info!("разговор: завершён после подтверждения инструмента");
-                    events.ended("command");
+                    if close_after_farewell {
+                        log::info!("разговор: завершён после прощания");
+                        events.ended("farewell");
+                    } else {
+                        log::info!("разговор: завершён после подтверждения инструмента");
+                        events.ended("command");
+                    }
                     self.player.finish(Duration::from_secs(3));
                     x.dialog().finish_turn("");
                     close(&sess);
@@ -4064,6 +4070,14 @@ impl Engine {
                                 if pre_muted {
                                     x.dialog().unmute();
                                     pre_muted = false;
+                                }
+                                if !is_stop && fastcmd::is_farewell(&command) {
+                                    log::info!("разговор: прощание «{}» — закрою после ответа", crate::plugins::clip(&command, 120));
+                                    close_after_farewell = true;
+                                    if speaking && close_armed_at.is_none() {
+                                        close_armed_at = Some(last_voice.unwrap_or_else(Instant::now));
+                                    }
+                                    x.dialog().request_close_after_farewell();
                                 }
                             }
                             HandleResult::Done => {
