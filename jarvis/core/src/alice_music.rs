@@ -178,13 +178,21 @@ impl AliceMusic {
         self.playing() || self.paused_since().is_some()
     }
 
-    pub fn snapshot(&self) -> Value {
+    pub fn title(&self) -> &str {
+        &self.track.title
+    }
+
+    pub(crate) fn cover(&self) -> String {
         let cover = self.track.cover_uri.trim_start_matches("https://");
-        let cover = if cover.is_empty() {
+        if cover.is_empty() {
             String::new()
         } else {
             format!("https://{}", cover.replace("%%", "400x400"))
-        };
+        }
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let cover = self.cover();
         let title = if self.track.title.is_empty() {
             "Яндекс Музыка"
         } else {
@@ -214,7 +222,8 @@ impl AliceMusic {
         let cmd = match op {
             "pause" => "пауза",
             "resume" => "продолжи",
-            "next" | "related" => "следующий трек",
+            "next" => "следующий трек",
+            "related" => "включи похожее",
             "prev" => "предыдущий трек",
             "stop" => "стоп",
             "like" if args["liked"].as_bool() == Some(false) => "убери лайк",

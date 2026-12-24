@@ -17,7 +17,10 @@ mod api;
 
 type Reply = oneshot::Sender<Result<Value, String>>;
 enum Request {
-    Call(String, Value, Reply),
+    /// (имя, аргументы, контекст межплагинного вызова или Null, ответ)
+    Call(String, Value, Value, Reply),
+    /// Ответ на `jarvis.plugins.call_async`: (номер колбэка, результат).
+    Deliver(u64, Value),
     Configure(Map<String, Value>),
     Event(Value),
     Stop,
@@ -62,6 +65,7 @@ struct Vm {
     deadline: Arc<Mutex<Instant>>,
     wall: Arc<Mutex<Instant>>,
     timers: api::Timers,
+    callbacks: api::Callbacks,
     audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
 
@@ -74,6 +78,7 @@ impl Vm {
         status: Arc<Mutex<String>>,
         stopped: Arc<AtomicBool>,
         runtime: tokio::runtime::Handle,
+        mailbox: mpsc::WeakSender<Request>,
     ) -> mlua::Result<(Self, Capabilities)> {
         let root = dir.canonicalize().map_err(mlua::Error::external)?;
         let main = dir
@@ -116,6 +121,7 @@ impl Vm {
             },
         )?;
         let api = lua.create_table()?;
+        let callbacks = api::Callbacks::default();
         let (timers, audio) = api::install(
             &lua,
             &api,
@@ -125,6 +131,8 @@ impl Vm {
             runtime,
             deadline.clone(),
             wall.clone(),
+            mailbox,
+            callbacks.clone(),
         )?;
         api.set("settings", lua.to_value(&settings)?)?;
         api.set(
@@ -265,6 +273,7 @@ impl Vm {
             deadline,
             wall,
             timers,
+            callbacks,
             audio: audio.clone(),
         };
         vm.lifecycle("init")?;
@@ -308,7 +317,20 @@ impl Vm {
         }
         Ok(())
     }
-    fn call(&self, name: &str, args: Value) -> mlua::Result<Value> {
+    fn deliver(&self, id: u64, value: Value) {
+        let Some(f) = self.callbacks.lock().unwrap().remove(&id) else {
+            return;
+        };
+        self.budget();
+        let arg = match self.lua.to_value(&value) {
+            Ok(v) => v,
+            Err(e) => return log::info!("колбэк Lua: {}", super::clip(&e.to_string(), 200)),
+        };
+        if let Err(e) = f.call::<()>(arg) {
+            log::info!("колбэк Lua: {}", super::clip(&e.to_string(), 200));
+        }
+    }
+    fn call(&self, name: &str, args: Value, ctx: Value) -> mlua::Result<Value> {
         let f = match name {
             "panel.action" => {
                 self.budget_for(20);
@@ -358,7 +380,8 @@ impl Vm {
                     .clone()
             }
         };
-        let result: mlua::Value = f.call(self.lua.to_value(&args)?)?;
+        let ctx = if ctx.is_null() { mlua::Value::Nil } else { self.lua.to_value(&ctx)? };
+        let result: mlua::Value = f.call((self.lua.to_value(&args)?, ctx))?;
         self.lua.from_value(result)
     }
     fn configure(&self, settings: Map<String, Value>) -> mlua::Result<()> {
@@ -389,6 +412,7 @@ impl Script {
         settings: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
         let (tx, mut rx) = mpsc::channel(16);
+        let mailbox = tx.downgrade();
         let (ready, wait) = oneshot::channel();
         let (exit_tx, exited) = oneshot::channel::<()>();
         let status = Arc::new(Mutex::new(String::new()));
@@ -409,6 +433,7 @@ impl Script {
                     st.clone(),
                     stop.clone(),
                     runtime.clone(),
+                    mailbox,
                 ) {
                     Ok(v) => v,
                     Err(e) => {
@@ -441,7 +466,7 @@ impl Script {
                         }
                         Request::Configure(s) => {
                             if let Err(e) = vm.configure(s) {
-                                *st.lock().unwrap() = super::clip(&e.to_string(), 200);
+                                *st.lock().unwrap() = super::clip(&user_error(&e.to_string()), 200);
                             }
                         }
                         Request::Event(ev) => {
@@ -449,9 +474,14 @@ impl Script {
                                 log::debug!("on_event Lua: {}", super::clip(&e.to_string(), 200));
                             }
                         }
-                        Request::Call(name, args, reply) => {
+                        Request::Deliver(id, value) => vm.deliver(id, value),
+                        Request::Call(name, args, ctx, reply) => {
                             if !reply.is_closed() {
-                                let _ = reply.send(vm.call(&name, args).map_err(|e| e.to_string()));
+                                let _ = reply.send(vm.call(&name, args, ctx).map_err(|e| {
+                                    let full = e.to_string();
+                                    log::debug!("Lua {name}: {}", super::clip(&full, 600));
+                                    user_error(&full)
+                                }));
                             }
                         }
                     }
@@ -505,13 +535,17 @@ impl Script {
         self.request_timeout(name, args, Duration::from_secs(21)).await
     }
     async fn request_timeout(&self, name: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_ctx(name, args, Value::Null, timeout).await
+    }
+    async fn request_ctx(&self, name: &str, args: Value, ctx: Value, timeout: Duration) -> Result<Value, String> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err("плагин остановлен".into());
         }
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .try_send(Request::Call(name.into(), args, tx))
-            .map_err(|e| e.to_string())?;
+        self.tx.try_send(Request::Call(name.into(), args, ctx, tx)).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => "Lua-плагин занят".to_string(),
+            mpsc::error::TrySendError::Closed(_) => "плагин остановлен".to_string(),
+        })?;
         tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| "Lua: время ожидания истекло".to_string())?
@@ -613,15 +647,35 @@ impl Script {
             Err(e) => format!("Ошибка Lua-плагина: {e}"),
         })
     }
+    /// Вызов инструмента другим плагином: структурный ответ и контекст `{caller, request_id}`.
+    pub async fn call_tool_ctx(&self, name: &str, args: Value, ctx: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_ctx(name, args, ctx, timeout).await
+    }
     pub async fn command(&self, text: &str) -> Option<String> {
         self.command_outcome(text).await.into_option()
     }
     pub async fn command_outcome(&self, text: &str) -> super::CommandOutcome {
+        self.command_outcome_with_speaker(text, None).await
+    }
+    pub async fn command_outcome_with_speaker(
+        &self,
+        text: &str,
+        speaker: Option<&crate::bio::SpeakerMatch>,
+    ) -> super::CommandOutcome {
         if !self.commands {
             return super::CommandOutcome::None;
         }
+        let ctx = match speaker {
+            Some(sp) => json!({ "speaker": sp }),
+            None => Value::Null,
+        };
         match self
-            .request("command", Value::String(super::command_text(text)))
+            .request_ctx(
+                "command",
+                Value::String(super::command_text(text)),
+                ctx,
+                Duration::from_secs(21),
+            )
             .await
         {
             Ok(Value::String(s)) => super::CommandOutcome::Handled(s),
@@ -670,16 +724,37 @@ impl Script {
 impl Drop for Vm {
     fn drop(&mut self) {
         self.timers.lock().unwrap().clear();
+        self.callbacks.lock().unwrap().clear();
         if let Some(audio) = &self.audio {
             audio.stop();
         }
     }
 }
 
+/// Ошибка Lua для человека: текст из error() без «runtime error», места в скрипте и трассировки стека.
+pub(crate) fn user_error(raw: &str) -> String {
+    let mut s = raw.split("stack traceback:").next().unwrap_or(raw).trim();
+    for prefix in ["runtime error:", "callback error:", "error:"] {
+        s = s.strip_prefix(prefix).map_or(s, str::trim);
+    }
+    while let Some(rest) = s.strip_prefix("[string \"").and_then(|r| r.split_once("\"]:")).map(|(_, r)| r) {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        s = rest.strip_prefix(':').unwrap_or(rest).trim();
+    }
+    if s.is_empty() { raw.trim().to_string() } else { s.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugins::{Hooks, Host};
+
+    #[test]
+    fn user_error_hides_lua_location_and_traceback() {
+        let raw = "runtime error: [string \"main.lua\"]:361: Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»\nstack traceback:\n  [C]: in ?\n  [C]: in function 'error'";
+        assert_eq!(user_error(raw), "Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»");
+        assert_eq!(user_error("плагин остановлен"), "плагин остановлен");
+    }
     #[tokio::test]
     async fn installs_example_zip_and_runs_it() {
         use std::io::Write;
@@ -722,15 +797,133 @@ mod tests {
         permissions: Vec<&str>,
         hooks: Hooks,
     ) -> (Arc<Host>, PathBuf) {
+        fixture_with(source, permissions, hooks, &["127.0.0.1"]).await
+    }
+    async fn fixture_with(
+        source: &str,
+        permissions: Vec<&str>,
+        hooks: Hooks,
+        network_allow: &[&str],
+    ) -> (Arc<Host>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("jarvis-lua-{}", crate::settings::rand_hex(6)));
         let plugin = dir.join("plugins/demo");
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(plugin.join("main.lua"), source).unwrap();
         std::fs::write(plugin.join("plugin.json"),json!({"id":"demo","name":"Lua demo","version":"1","kind":"lua","category":"fun","main":"main.lua","permissions":permissions,
-            "network_allow":["127.0.0.1"],"settings":[{"key":"answer","type":"text","default":"орел"}]}).to_string()).unwrap();
+            "network_allow":network_allow,"settings":[{"key":"answer","type":"text","default":"орел"}]}).to_string()).unwrap();
         let host = Host::new(dir.clone(), hooks);
         host.load().await;
         (host, dir)
+    }
+    #[tokio::test]
+    async fn plugins_call_each_other_with_ids_timeouts_and_no_deadlocks() {
+        let dir = std::env::temp_dir().join(format!("jarvis-p2p-{}", crate::settings::rand_hex(6)));
+        for (id, perms, source) in [
+            ("search", vec!["tools", "plugins"], r#"return {tools={
+                {name='find',description='поиск',parameters={type='object'},handler=function(args, ctx)
+                    return {query=args.q, caller=ctx and ctx.caller, request_id=ctx and ctx.request_id, hits={'a','b'}}
+                end},
+                {name='back',description='обратно',parameters={type='object'},handler=function(args, ctx)
+                    return jarvis.plugins.call('agent', 'ask', {q='x'})
+                end},
+                {name='slow',description='долго',parameters={type='object'},handler=function()
+                    local t = jarvis.now() while jarvis.now() - t < 1500 do end return 'late'
+                end},
+            }}"#),
+            ("agent", vec!["tools", "plugins"], r#"
+            local async_result = nil
+            return {tools={
+                {name='ask',description='спросить',parameters={type='object'},handler=function(args)
+                    return jarvis.plugins.call('search', 'find', {q=args.q})
+                end},
+                {name='loop',description='кольцо',parameters={type='object'},handler=function()
+                    return jarvis.plugins.call('search', 'back', {})
+                end},
+                {name='list',description='список',parameters={type='object'},handler=function()
+                    return jarvis.plugins.list()
+                end},
+                {name='missing',description='нет',parameters={type='object'},handler=function()
+                    return jarvis.plugins.call('search', 'nope', {})
+                end},
+                {name='slow',description='таймаут',parameters={type='object'},handler=function()
+                    return jarvis.plugins.call('search', 'slow', {}, {timeout_ms=1000})
+                end},
+                {name='later',description='асинхронно',parameters={type='object'},handler=function()
+                    return jarvis.plugins.call_async('search', 'find', {q='async'}, nil, function(r) async_result = r end)
+                end},
+                {name='result',description='результат',parameters={type='object'},handler=function()
+                    return async_result or false
+                end},
+            }}"#),
+        ] {
+            let plugin = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(plugin.join("main.lua"), source).unwrap();
+            std::fs::write(plugin.join("plugin.json"), json!({"id":id,"name":id,"version":"1","kind":"lua",
+                "category":"fun","main":"main.lua","permissions":perms}).to_string()).unwrap();
+        }
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let call = |tool: &'static str| {
+            let host = host.clone();
+            async move {
+                let rt = host.inner.lock().unwrap().plugins["agent"].rt.clone().unwrap();
+                rt.call_tool_value(tool, json!({"q": "погода"}), Value::Null, Duration::from_secs(10)).await.unwrap()
+            }
+        };
+        let r = call("ask").await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["query"], "погода");
+        assert_eq!(r["result"]["caller"], "agent");
+        assert_eq!(r["result"]["request_id"], r["request_id"]);
+        assert_eq!(r["result"]["hits"][1], "b");
+        let r = call("loop").await.unwrap();
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["ok"], false, "{r}");
+        assert_eq!(r["result"]["code"], "denied", "{r}");
+        let list = call("list").await.unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list[0]["id"], "search");
+        assert_eq!(call("missing").await.unwrap()["code"], "not_found");
+        assert_eq!(call("slow").await.unwrap()["code"], "timeout");
+        let id = call("later").await.unwrap();
+        assert!(id.as_str().unwrap().starts_with("agent:"), "{id}");
+        let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let r = call("result").await.unwrap();
+                if r != false {
+                    break r;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(delivered["ok"], true, "{delivered}");
+        assert_eq!(delivered["request_id"], id);
+        assert_eq!(delivered["result"]["query"], "async");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[tokio::test]
+    async fn spectrum_and_udp_need_permissions() {
+        let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            return {music = jarvis.music ~= nil, udp = jarvis.udp ~= nil, plugins = jarvis.plugins ~= nil}
+        end}}}"#, vec!["tools"]).await;
+        let probe: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+        assert_eq!(probe, json!({"music": false, "plugins": false, "udp": false}));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            local s = jarvis.music.spectrum()
+            local ok, err = pcall(jarvis.udp.send, '10.1.2.3', 7777, 'x')
+            local fast = pcall(jarvis.timers.every, 33, function() end)
+            return {bands = #s.bands, udp_denied = not ok and tostring(err):find('network_allow') ~= nil, fast = fast}
+        end}}}"#, vec!["tools", "spectrum", "udp", "timers"]).await;
+        let probe: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+        assert_eq!(probe, json!({"bands": 12, "fast": true, "udp_denied": true}));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
     async fn panel_pairing_uses_only_declared_actions_and_ephemeral_input() {
@@ -765,6 +958,24 @@ mod tests {
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[tokio::test]
+    async fn scenario_calls_only_the_selected_running_plugin() {
+        let (host, dir) = fixture(r#"
+            return { command = function(text)
+                if text == "включи мою волну" then return "Включаю" end
+            end }
+        "#, vec!["commands"]).await;
+        assert_eq!(host.scenario_targets(), [json!({"id":"demo", "name":"Lua demo"})]);
+        assert!(host.scenario_command("demo", "Включи мою волну!").await.is_ok());
+        assert!(host.scenario_command("other", "Включи мою волну!").await.is_err());
+        assert!(host.scenario_command("demo", "Другое").await.is_err());
+        host.set_enabled("demo", false).await.unwrap();
+        assert!(host.scenario_targets().is_empty());
+        assert!(host.scenario_command("demo", "Включи мою волну!").await.is_err());
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn lifecycle_tools_commands_and_settings() {
         let (host,dir)=fixture(r#"
@@ -937,6 +1148,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
+    async fn fetch_allows_ip_inside_cidr_and_rejects_outside() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                let head = String::from_utf8_lossy(&request[..n]).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let bytes = match path.as_str() {
+                    "/redirect-out" => {
+                        "HTTP/1.1 302 Found\r\nLocation: http://8.8.8.8/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    "/redirect-in" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    _ => "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ninside".to_string(),
+                };
+                socket.write_all(bytes.as_bytes()).await.unwrap();
+            }
+        });
+        let source = format!(
+            r#"return {{tools={{{{name='http',description='x',parameters={{}},handler=function(a)
+          if a.mode == 'denied' then return jarvis.fetch('http://8.8.8.8/') end
+          if a.mode == 'redirect_out' then return jarvis.fetch('http://127.0.0.1:{port}/redirect-out') end
+          if a.mode == 'redirect_in' then return jarvis.fetch('http://127.0.0.1:{port}/redirect-in') end
+          if a.mode == 'ipv6' then return jarvis.fetch('http://[::1]:1/') end
+          return jarvis.fetch('http://127.0.0.1:{port}/')
+        end}}}}}}"#
+        );
+        let (host, dir) = fixture_with(
+            &source,
+            vec!["tools", "network"],
+            Hooks::default(),
+            &["127.0.0.0/8", "::1/128"],
+        )
+        .await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        let inside: Value =
+            serde_json::from_str(&host.call_tool("http", "{}").await.unwrap()).unwrap();
+        assert_eq!(inside["status"], 200);
+        assert_eq!(inside["body"], "inside");
+        assert!(
+            host.call_tool("http", r#"{"mode":"denied"}"#)
+                .await
+                .unwrap()
+                .contains("network_allow")
+        );
+        let redirected: Value = serde_json::from_str(
+            &host.call_tool("http", r#"{"mode":"redirect_in"}"#)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(redirected["status"], 200);
+        assert!(
+            host.call_tool("http", r#"{"mode":"redirect_out"}"#)
+                .await
+                .unwrap()
+                .contains("запрещённый")
+        );
+        // AC-3: [::1] в URL проходит allowlist ::1/128; отказ уже на подключении, не в network_allow.
+        let ipv6 = host.call_tool("http", r#"{"mode":"ipv6"}"#).await.unwrap();
+        assert!(!ipv6.contains("network_allow"), "{ipv6}");
+        server.await.unwrap();
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[tokio::test]
     async fn weather_picks_town_by_region_and_accepts_coordinates() {
         let weather = concat!(
             r#"
@@ -956,7 +1238,7 @@ mod tests {
             return {ok=true,status=200,body=jarvis.json.encode(value)}
           end
         "#,
-            include_str!("../../../../plugins/weather/main.lua")
+            include_str!("testdata/weather/main.lua")
         );
         let (host, dir) = fixture(weather, vec!["tools", "commands", "storage"]).await;
         let penza = host
@@ -987,7 +1269,7 @@ mod tests {
             return {ok=true,status=200,body=jarvis.json.encode(value)}
           end
         "#,
-            include_str!("../../../../plugins/weather/main.lua")
+            include_str!("testdata/weather/main.lua")
         );
         let (host, dir) = fixture(weather, vec!["tools", "commands", "storage"]).await;
         let answer = host
@@ -1004,7 +1286,7 @@ mod tests {
         let currency = concat!(
             r#"jarvis.fetch=function(url) return {ok=true,status=200,body=jarvis.json.encode({Valute={USD={Value=90,Nominal=1},EUR={Value=100,Nominal=1}}})} end
         "#,
-            include_str!("../../../../plugins/currency/main.lua")
+            include_str!("testdata/currency/main.lua")
         );
         let (host, dir) = fixture(currency, vec!["tools", "commands", "storage"]).await;
         let answer = host.command("сколько 100 евро").await.unwrap();
@@ -1021,7 +1303,7 @@ mod tests {
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
         let (host, dir) = fixture(
-            include_str!("../../../../plugins/dice/main.lua"),
+            include_str!("testdata/dice/main.lua"),
             vec!["tools", "commands"],
         )
         .await;
@@ -1257,9 +1539,9 @@ mod tests {
             use std::io::Write;
             let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
             z.start_file("plugin.json", zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(include_bytes!("../../../../plugins/yandexhome/plugin.json")).unwrap();
+            z.write_all(include_bytes!("testdata/yandexhome/plugin.json")).unwrap();
             z.start_file("main.lua", zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(include_bytes!("../../../../plugins/yandexhome/main.lua")).unwrap();
+            z.write_all(include_bytes!("testdata/yandexhome/main.lua")).unwrap();
             z.finish().unwrap();
         }
         assert!(host_unoff.install(&zip_bytes, "file", false).await.is_err());
@@ -1276,12 +1558,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut manifest: Value = serde_json::from_str(include_str!("../../../../plugins/yandexhome/plugin.json")).unwrap();
+        let mut manifest: Value = serde_json::from_str(include_str!("testdata/yandexhome/plugin.json")).unwrap();
         manifest["network_allow"] = json!(["127.0.0.1"]);
         let src = format!(
             "jarvis.yandex_api = '{}'\n{}",
             url,
-            include_str!("../../../../plugins/yandexhome/main.lua")
+            include_str!("testdata/yandexhome/main.lua")
         );
         let pdir = dir.join("plugins/yandexhome");
         std::fs::create_dir_all(&pdir).unwrap();
@@ -1593,12 +1875,12 @@ mod tests {
         let pdir = dir.join("plugins/telegram");
         std::fs::create_dir_all(&pdir).unwrap();
         let mut manifest: Value =
-            serde_json::from_str(include_str!("../../../../plugins/telegram/plugin.json")).unwrap();
+            serde_json::from_str(include_str!("testdata/telegram/plugin.json")).unwrap();
         manifest["network_allow"] = json!(["127.0.0.1", "api.telegram.org"]);
         std::fs::write(pdir.join("plugin.json"), manifest.to_string()).unwrap();
         let source = format!(
             "jarvis.telegram_api_base = \"http://{addr}\"\njarvis.telegram_poll_timeout = 0\n{}",
-            include_str!("../../../../plugins/telegram/main.lua")
+            include_str!("testdata/telegram/main.lua")
         );
         std::fs::write(pdir.join("main.lua"), source).unwrap();
 
@@ -1746,12 +2028,12 @@ mod tests {
         let pdir = dir.join("plugins/telegram");
         std::fs::create_dir_all(&pdir).unwrap();
         let mut manifest: Value =
-            serde_json::from_str(include_str!("../../../../plugins/telegram/plugin.json")).unwrap();
+            serde_json::from_str(include_str!("testdata/telegram/plugin.json")).unwrap();
         manifest["network_allow"] = json!(["127.0.0.1", "api.telegram.org"]);
         std::fs::write(pdir.join("plugin.json"), manifest.to_string()).unwrap();
         let source = format!(
             "jarvis.telegram_api_base = \"http://{addr}\"\njarvis.telegram_poll_timeout = 0\n{}",
-            include_str!("../../../../plugins/telegram/main.lua")
+            include_str!("testdata/telegram/main.lua")
         );
         std::fs::write(pdir.join("main.lua"), source).unwrap();
 
@@ -1944,9 +2226,21 @@ mod tests {
         let mut tools = crate::tools::Tools::new(host.clone(), store);
         for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
             let (m, h) = (music.clone(), host.clone());
-            *target = Some(Arc::new(move |q, src| {
+            *target = Some(Arc::new(move |req: crate::tools::MusicPlayRequest| {
                 let (m, h) = (m.clone(), h.clone());
-                Box::pin(async move { m.play_with_source(&h, &q, src.as_deref(), queue).await })
+                Box::pin(async move {
+                    m.play_with_options(
+                        &h,
+                        &req.query,
+                        crate::music::MusicPlayOpts {
+                            source: req.source.as_deref(),
+                            account: req.account.as_deref(),
+                            speaker: req.speaker.as_ref(),
+                        },
+                        queue,
+                    )
+                    .await
+                })
             }));
         }
         tools.music_ctl = Some({
@@ -2007,12 +2301,12 @@ mod tests {
         std::fs::create_dir_all(&pdir).unwrap();
         std::fs::write(
             pdir.join("plugin.json"),
-            include_str!("../../../../plugins/yandex-music/plugin.json"),
+            include_str!("testdata/yandex-music/plugin.json"),
         )
         .unwrap();
         std::fs::write(
             pdir.join("main.lua"),
-            include_str!("../../../../plugins/yandex-music/main.lua"),
+            include_str!("testdata/yandex-music/main.lua"),
         )
         .unwrap();
         std::fs::write(
@@ -2052,8 +2346,174 @@ mod tests {
         assert!(snap["value"]["liked_ids"].is_array());
         assert!(p.runtime.notify("volume", json!({"v": 0.42})).await.is_ok());
 
+        let ym_src = include_str!("testdata/yandex-music/main.lua");
+        assert!(
+            ym_src.find("local function editorial(").unwrap()
+                < ym_src.find("local function parse_album_item(").unwrap(),
+            "editorial must be declared before parse_album_item in Lua chunk"
+        );
         let need_tok = host.command("включи мою волну").await.unwrap();
         assert!(need_tok.contains("OAuth-токен"));
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn yandex_music_before_accounts_keeps_single_login() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-ym-single-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins").join("yandex-music");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("plugin.json"), include_str!("testdata/yandex-music/plugin.json")).unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            "return { music = function(r) if r.op == 'snapshot' then return { value = {} } end error('Неизвестное действие') end, command = function() end, panel_action = function() end }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugins.json"),
+            json!({"yandex-music": {"enabled": true, "official": true, "source": crate::DEFAULT_REPO, "installed_at": "2026-12-22T10:00:00Z"}}).to_string(),
+        )
+        .unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        assert!(matches!(host.yandex_accounts(Duration::from_secs(1)).await, crate::plugins::YandexAccounts::Single));
+        host.load().await;
+        assert!(host.music_provider("yandex-music").is_some());
+        assert!(matches!(host.yandex_accounts(Duration::from_secs(5)).await, crate::plugins::YandexAccounts::Single));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn yandex_music_multi_account_lua_plugin() {
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-lua-ym-multi-{}",
+            crate::settings::rand_hex(6)
+        ));
+        let pdir = dir.join("plugins").join("yandex-music");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            include_str!("testdata/yandex-music/plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("main.lua"),
+            include_str!("testdata/yandex-music/main.lua"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugins.json"),
+            serde_json::to_string(&serde_json::json!({
+                "yandex-music": {
+                    "enabled": true,
+                    "official": true,
+                    "source": crate::DEFAULT_REPO,
+                    "installed_at": "2026-12-22T10:00:00Z"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let _p = host
+            .music_provider("yandex-music")
+            .expect("yandex-music multi-account must register");
+
+        // Add two accounts directly into plugin storage format (offline, no network calls needed).
+        let store_dir = dir.join("plugins-data");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store_path = store_dir.join("yandex-music.json");
+        let seeded = json!({
+            "accounts": [
+                {
+                    "id": "acc-anya",
+                    "uid": "111",
+                    "login": "anya_ya",
+                    "display_name": "Анна",
+                    "label": "Аня",
+                    "aliases": ["Анечка", "Анна"],
+                    "voiceprint_id": "vp-anya",
+                    "token": "test-token-anya-1234567890"
+                },
+                {
+                    "id": "acc-dima",
+                    "uid": "222",
+                    "login": "dima_ya",
+                    "display_name": "Дмитрий",
+                    "label": "Дима",
+                    "aliases": ["Димон"],
+                    "voiceprint_id": "vp-dima",
+                    "token": "test-token-dima-0987654321"
+                }
+            ],
+            "active_account_id": "acc-anya"
+        });
+        std::fs::write(&store_path, serde_json::to_string(&seeded).unwrap()).unwrap();
+        host.stop_all().await;
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let p = host.music_provider("yandex-music").unwrap();
+
+        // 0. Пока плагин занят, отдаётся прошлый список; без ожидания он ещё неизвестен.
+        use crate::plugins::YandexAccounts;
+        assert!(matches!(host.last_yandex_accounts(), YandexAccounts::Busy));
+        assert!(matches!(host.yandex_accounts(Duration::from_secs(5)).await, YandexAccounts::Known(l) if l["accounts"].as_array().unwrap().len() == 2));
+        assert!(matches!(host.last_yandex_accounts(), YandexAccounts::Known(_)));
+
+        // 1. accounts_list must never leak raw tokens.
+        let list = p
+            .runtime
+            .request("music", json!({"op": "accounts_list", "args": {}}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        let list_str = serde_json::to_string(&list).unwrap();
+        assert!(!list_str.contains("test-token-anya-1234567890"), "token leaked: {list_str}");
+        assert!(!list_str.contains("test-token-dima-0987654321"), "token leaked: {list_str}");
+        assert_eq!(list["value"]["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(list["value"]["active_id"], "acc-anya");
+        assert_eq!(list["value"]["default_account_id"], "acc-anya");
+
+        // 2. Explicit voice switch changes active default account.
+        let (sw, _) = host
+            .command_outcome_detail_with_speaker("переключи аккаунт яндекс музыки на Диму", None, None)
+            .await;
+        let sw_text = match sw {
+            crate::plugins::CommandOutcome::Handled(s) => s,
+            other => panic!("expected Handled switch reply, got {other:?}"),
+        };
+        assert!(sw_text.contains("Дима"), "unexpected switch reply: {sw_text}");
+        let list2 = p
+            .runtime
+            .request("music", json!({"op": "accounts_list", "args": {}}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(list2["value"]["default_account_id"], "acc-dima");
+
+        // 3. Unknown explicit account reports configured account names.
+        let (miss, _) = host
+            .command_outcome_detail_with_speaker("переключи аккаунт яндекс музыки на Петю", None, None)
+            .await;
+        let miss_text = match miss {
+            crate::plugins::CommandOutcome::Handled(s) => s,
+            other => panic!("expected Handled missing-account reply, got {other:?}"),
+        };
+        assert!(
+            miss_text.contains("Аня") && miss_text.contains("Дима"),
+            "missing account reply should list known accounts: {miss_text}"
+        );
+
+        // 4. account_remove deletes the requested account and keeps the remaining one.
+        let rm = p
+            .runtime
+            .request("music", json!({"op": "account_remove", "args": {"id": "acc-dima"}}), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(rm["value"]["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(rm["value"]["default_account_id"], "acc-anya");
 
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);

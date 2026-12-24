@@ -47,6 +47,7 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
     let active_prof = s.active_profile();
     let model = crate::hardware::station_model();
     let e = &app.engine;
+    let track = music.get("track").or_else(|| music.get("cur")).unwrap_or(&Value::Null);
     let talking = e.talking();
     let phase = if talking { e.leds.phase().name() } else { "idle" };
     let last_turn = e.journal.items(1).into_iter().next();
@@ -76,8 +77,8 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "music": {
             "playing": music["playing"].as_bool().unwrap_or(false),
             "paused": music["paused"].as_bool().unwrap_or(false),
-            "title": music["cur"]["title"].as_str().unwrap_or(""),
-            "author": music["cur"]["author"].as_str().unwrap_or(""),
+            "title": track["Title"].as_str().unwrap_or(""),
+            "author": track["Author"].as_str().unwrap_or(""),
             "source": music["source"].as_str().unwrap_or(""),
         },
         "timers_count": app.timers.list().into_iter().filter(|i| i.enabled).count(),
@@ -249,7 +250,14 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
     let respect_night = req
         .respect_night
         .unwrap_or_else(|| saved.as_ref().is_none_or(|p| p.respect_night));
+    // Промолчанное не пропадает: его отдаст «что я пропустил».
+    let keep_missed = || app.engine.timers.add_missed(false, &text, app.store.with(|s| s.now()).timestamp().as_second());
+    if app.store.with(|s| s.dnd()) {
+        keep_missed();
+        return reply(StatusCode::OK,json!({"ok":true,"skipped":"do_not_disturb"}));
+    }
     if respect_night && app.store.is_night() {
+        keep_missed();
         return reply(
             StatusCode::OK,
             json!({"ok": true, "skipped": "night_mode"}),
@@ -517,11 +525,15 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
             let Some(muted) = v["muted"].as_bool() else {
                 return bad("Укажите muted: true/false");
             };
+            let hardware = crate::buttons::mic_switch();
+            if !muted && hardware == Some(true) {
+                return bad("Микрофон выключен кнопкой на колонке");
+            }
             let e = app.engine.clone();
+            let data_dir = app.data_dir.clone();
             match tokio::task::spawn_blocking(move || {
-                e.mic.set_muted(muted);
-                e.leds.set_muted(muted);
-                let _ = crate::speakervol::set_mute(muted);
+                e.set_mic_muted(muted);
+                crate::buttons::persist_mic_muted(&data_dir, hardware, muted);
             })
             .await
             {
@@ -543,7 +555,7 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
             if prof.is_empty() {
                 return bad("Укажите profile (id или название)");
             }
-            match app.engine.tools.switch_profile(prof) {
+            match app.engine.tools.select_profile_from_ha(prof) {
                 Ok(msg) => reply(StatusCode::OK, json!({"ok": true, "message": msg})),
                 Err(e) => bad(e),
             }
@@ -641,19 +653,22 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                     if id.is_empty() {
                         return bad("Укажите id таймера");
                     }
-                    reply(StatusCode::OK, json!({"ok": true, "removed": app.timers.remove(id)}))
+                    match app.timers.remove(id) {
+                        Ok(removed) => reply(StatusCode::OK, json!({"ok": true, "removed": removed})),
+                        Err(e) => bad(e),
+                    }
                 }
                 "add" => {
                     let now_u = app.store.with(|s| s.now().timestamp().as_second());
-                    let secs = v["seconds"].as_i64().unwrap_or(0)
-                        + v["minutes"].as_i64().unwrap_or(0) * 60
-                        + v["hours"].as_i64().unwrap_or(0) * 3600;
+                    let secs = crate::timers::duration_arg(&v);
                     if !(1..=86400).contains(&secs) {
                         return bad("Укажите длительность таймера от 1 секунды до 24 часов");
                     }
                     let label = v["label"].as_str().unwrap_or("").trim().to_string();
-                    let item = app.timers.add(Kind::Timer, now_u + secs, secs, label, vec![]);
-                    reply(StatusCode::OK, json!({"ok": true, "item": item}))
+                    match app.timers.try_add(Kind::Timer, now_u + secs, secs, label, vec![]) {
+                        Ok(item) => reply(StatusCode::OK, json!({"ok": true, "item": item})),
+                        Err(e) => bad(e),
+                    }
                 }
                 _ => reply(StatusCode::OK, json!({"ok": true, "items": app.timers.list()})),
             }
@@ -1126,6 +1141,45 @@ mod tests {
         );
         let app = super::super::Web::new(store, host, proxy, dir.clone(), engine, timers, bio);
         (app, dir)
+    }
+
+    #[tokio::test]
+    async fn phrases_do_not_select_an_assistant_but_wake_words_and_explicit_ha_actions_still_do() {
+        let (app, dir) = test_app();
+        app.store.update(|s| -> std::io::Result<()> {
+            s.standalone_no_alice = true;
+            s.profiles[0].mode = "classic".into();
+            s.profiles[0].llm_engine = "local".into();
+            s.profiles.push(Profile {
+                id: "p2".into(),
+                name: "Алиса".into(),
+                wake_words: vec!["alice".into()],
+                mode: "classic".into(),
+                llm_engine: "local".into(),
+                ..Default::default()
+            });
+            Ok(())
+        }).unwrap();
+
+        for phrase in [
+            "переключи на Алису",
+            "Джарвис, переключи ассистента на Алису",
+            "переключи профиль на Алису",
+            "включи профиль Алиса",
+            "смени профиль на Алису",
+        ] {
+            app.engine.clone().text_turn_reply(phrase.to_owned(), false, None).await.unwrap();
+            let s = app.store.get();
+            assert_eq!(s.active, "p1", "{phrase}");
+            assert_eq!(s.profile_for_wake("jarvis").unwrap().id, "p1");
+            assert_eq!(s.profile_for_wake("alice").unwrap().id, "p2");
+        }
+
+        let response = action(State(app.clone()), Json(json!({"action":"profile", "profile":"p2"}))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(app.store.get().active, "p2");
+        assert_eq!(app.store.get().profile_for_wake("jarvis").unwrap().id, "p1");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

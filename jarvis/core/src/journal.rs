@@ -9,7 +9,12 @@ use std::{
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Turn {
+    #[serde(skip)]
+    pub memory_scope: Option<String>,
     pub id: i64,
+    /// Ассистент, который отвечал на реплику (по слову активации или по умолчанию).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
     pub ts: f64,
     pub text: String,
     pub answer: String,
@@ -21,6 +26,11 @@ pub struct Turn {
     pub model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// Есть запись того, что ушло в облако на этой реплике («Послушать» в журнале).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub heard: bool,
+    #[serde(skip)]
+    pub heard_clip: Option<crate::heard::Clip>,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -31,6 +41,8 @@ pub fn now_s() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as f64 / 1000.0).unwrap_or(0.0)
 }
 
+const JOURNAL_LIMIT: usize = 200;
+
 #[derive(Default)]
 struct St {
     items: VecDeque<Turn>, // новые — в начале
@@ -40,6 +52,9 @@ struct St {
 
 #[derive(Default)]
 pub struct Journal {
+    pub scope: Mutex<Option<Box<dyn Fn() -> Option<String> + Send + Sync>>>,
+    /// Чей это разговор: ассистент, вызванный словом активации, иначе выбранный по умолчанию.
+    pub speaker: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
     st: Mutex<St>,
     /// Реплика закончилась (общий чат ChatGPT, память).
     pub on_remember: Mutex<Option<Box<dyn Fn(Turn) + Send + Sync>>>,
@@ -47,11 +62,13 @@ pub struct Journal {
 
 impl Journal {
     pub fn new_turn(&self, route: &str, model: &str) -> i64 {
+        let memory_scope = self.scope.lock().unwrap().as_ref().and_then(|f| f());
+        let profile = self.speaker.lock().unwrap().as_ref().map(|f| f()).unwrap_or_default();
         let mut st = self.st.lock().unwrap();
         st.next += 1;
         let id = st.next;
-        st.items.push_front(Turn { id, ts: now_s(), route: route.into(), model: model.into(), ..Default::default() });
-        st.items.truncate(100);
+        st.items.push_front(Turn { id, memory_scope, profile, ts: now_s(), route: route.into(), model: model.into(), ..Default::default() });
+        st.items.truncate(JOURNAL_LIMIT);
         id
     }
 
@@ -97,6 +114,15 @@ impl Journal {
         self.st.lock().unwrap().items.iter().take(limit).cloned().collect()
     }
 
+    /// Page older turns by ID so a new reply cannot shift the next page.
+    pub fn page(&self, before: Option<i64>) -> (Vec<Turn>, bool) {
+        const PAGE: usize = 50;
+        let st = self.st.lock().unwrap();
+        let mut turns = st.items.iter().filter(|turn| before.is_none_or(|id| turn.id < id));
+        let page = turns.by_ref().take(PAGE).cloned().collect();
+        (page, turns.next().is_some())
+    }
+
     /// Реплика, выполненная без разговора с моделью (стоп, команда Алисе, умный дом).
     pub fn note(&self, route: &str, text: &str, answer: &str) {
         let id = self.new_turn(route, "");
@@ -112,5 +138,28 @@ impl Journal {
         let id = self.new_turn("Джарвис", "");
         self.update(id, |t| t.error = msg.into());
         log::info!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_pages_do_not_shift_when_new_turns_arrive() {
+        let journal = Journal::default();
+        for _ in 0..JOURNAL_LIMIT + 10 { journal.new_turn("", ""); }
+        let (first, more) = journal.page(None);
+        assert!(more);
+        assert_eq!(first.len(), 50);
+        let cursor = first.last().unwrap().id;
+        journal.new_turn("", "");
+        let (second, more) = journal.page(Some(cursor));
+        assert!(more);
+        assert_eq!(second[0].id, cursor - 1);
+        let (last, more) = journal.page(Some(20));
+        assert!(!more);
+        assert_eq!(last.last().unwrap().id, 12);
+        assert!(journal.page(Some(12)).0.is_empty());
     }
 }

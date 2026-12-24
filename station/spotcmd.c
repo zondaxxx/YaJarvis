@@ -3,6 +3,9 @@
  * отдельным процессом для jarvisd.
  *
  * Читает со stdin звук: моно, 16 кГц, s16le (тот же обработанный микрофон, что идёт в jarvisd).
+ * С JARVIS_SPOT_CH3=1 — три чередующихся канала, как у штатной Алисы: основной vqe_0, шумоподавитель
+ * фона BNR и синхронный сырой главный микрофон. Модель получает каждый канал своего типа:
+ * 0 — основной, 3 — BNR (bnr-channel в flags.txt), 4 — сырой (freq-filter-audio-channel raw-mic).
  * Каждое услышанное слово пишет в stdout строкой "HIT <фраза>". Сообщения о работе — в stderr.
  * Модель и библиотека — штатные файлы прошивки: libyandex_evil.so и spotter_models/command.
  * Отдельный процесс, а не код внутри maind: если что-то пойдёт не так, Алиса этого не заметит.
@@ -40,6 +43,7 @@ static void (*sp_submit)(P, const void *, size_t, P *);
 static int (*sp_next)(P, P *);
 static const char *(*sp_phrase)(P, P *);
 static void (*sp_reset_timings)(P, P *);
+static void (*sp_destroy)(P);
 static const char *(*err_msg)(P);
 static void (*err_free)(P);
 
@@ -47,6 +51,28 @@ static int failed(const char *what, P err) {
     if (!err) return 0;
     const char *m = err_msg ? err_msg(err) : NULL;
     fprintf(stderr, "spotcmd: %s: %s\n", what, m ? m : "?");
+    if (err_free) err_free(err);
+    return 1;
+}
+
+/* Ошибка открытия модели: путь и имена файлов в папке — по ним видно устройство модели
+ * на незнакомой прошивке (обычная flags.txt или составная multiflags.txt из частей). */
+static int failed_model(const char *model, P err) {
+    if (!err) return 0;
+    const char *m = err_msg ? err_msg(err) : NULL;
+    fprintf(stderr, "spotcmd: модель %s: %s; файлы:", model, m && *m ? m : "(библиотека не дала текст ошибки)");
+    DIR *d = opendir(model);
+    int shown = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) && shown < 12) {
+            if (e->d_name[0] == '.') continue;
+            fprintf(stderr, " %s", e->d_name);
+            shown++;
+        }
+        closedir(d);
+    }
+    fprintf(stderr, shown ? "\n" : " (нет)\n");
     if (err_free) err_free(err);
     return 1;
 }
@@ -199,6 +225,8 @@ static const char *find_updated_model(char *out, size_t out_sz) {
                         char probe[1024];
                         snprintf(probe, sizeof(probe), "%s/flags.txt", out);
                         if (access(probe, R_OK) == 0) return out;
+                        snprintf(probe, sizeof(probe), "%s/multiflags.txt", out);
+                        if (access(probe, R_OK) == 0) return out;
                     }
                 }
             }
@@ -240,41 +268,62 @@ int main(int argc, char **argv) {
     *(void **)&err_msg = dlsym(lib, "spotter_error_get_message");
     *(void **)&err_free = dlsym(lib, "spotter_error_free");
     *(void **)&sp_reset_timings = dlsym(lib, "spotter_reset_timings");
+    /* Ограничиваем обход утечки конкретной библиотекой, независимо от каталога прошивки. */
+    const char *base = strrchr(used, '/');
+    if (strcmp(base ? base + 1 : used, "libyandex_spotter.so") == 0)
+        *(void **)&sp_destroy = dlsym(lib, "spotter_destroy");
 
     P err = NULL;
     P conf = conf_read(model, &err);
-    if ((failed("модель", err) || !conf) && argc <= 1 && strcmp(model, MODEL) != 0) {
+    int bad = failed_model(model, err) || !conf;
+    if (bad && argc <= 1 && strcmp(model, MODEL) != 0) {
         model = MODEL;
         err = NULL;
         conf = conf_read(model, &err);
+        bad = failed_model(model, err) || !conf;
     }
-    if (failed("модель", err) || !conf) return 3;
+    /* Код 3 — модель не подошла библиотеке: ядро попробует следующую. */
+    if (bad) return 3;
     err = NULL;
     int rate = conf_rate(conf, &err);
     failed("частота", err);
 
-    /* у нас один канал — обработанный микрофон; им заполняем все каналы, которые просит модель */
-    int types[MAXCH], n = 0;
+    /* Моно: обработанным микрофоном заполняем все каналы модели. Три канала: каждому типу — свой. */
+    const char *ch3_env = getenv("JARVIS_SPOT_CH3");
+    int ch3 = ch3_env && strcmp(ch3_env, "1") == 0;
+    int in_ch = ch3 ? 3 : 1;
+    int types[MAXCH], src[MAXCH], n = 0;
     for (int t = 0; t < TYPES; t++) {
         err = NULL;
         long c = conf_chans(conf, t, &err);
         if (failed("каналы", err)) continue;
-        for (long i = 0; i < c && c < 8 && n < MAXCH; i++) types[n++] = t;
+        for (long i = 0; i < c && c < 8 && n < MAXCH; i++) {
+            src[n] = !ch3 ? 0 : t == 3 ? 1 : t == 4 ? 2 : 0;
+            types[n++] = t;
+        }
     }
-    if (n == 0) types[n++] = 0;
+    if (n == 0) {
+        src[n] = 0;
+        types[n++] = 0;
+    }
     err = NULL;
     P sp = sp_create(conf, 16000, n, types, false, &err);
     if (failed("создание", err) || !sp) return 4;
-    fprintf(stderr, "spotcmd: готов (%s, %d Гц, каналов %d)\n", model, rate, n);
+    fprintf(stderr, "spotcmd: готов (%s, %d Гц, каналов %d, на входе %d)\n", model, rate, n, in_ch);
 
-    short in[160], out[160 * MAXCH];
+    short in[160 * 3], out[160 * MAXCH];
     /* Пауза 1,2 с — для одного и того же слова. Разные слова проходят: у модели «громче» порог
      * втрое ниже «тише», и ложное «громче» в начале «тише» не должно глушить само «тише». */
     char last_ph[8][32] = {{0}};
     long long last_t[8] = {0};
     long long prev_in = 0;
+    /* На Миди libyandex_spotter удерживает около 45 МиБ за час даже на тишине.
+     * Ограничиваем время жизни детектора по объёму звука на канал. Ждём паузу
+     * в основном канале, но не дольше 30 с при постоянном фоновом шуме. */
+    const size_t renew_after = 16000 * 300, max_wait = 16000 * 30;
+    size_t samples = 0, quiet = 0;
     for (;;) {
-        size_t got = fread(in, sizeof(short), 160, stdin);
+        size_t got = fread(in, sizeof(short) * in_ch, 160, stdin);
         if (got == 0) break;
         long long t_now = now_ms();
         if (prev_in != 0 && t_now - prev_in > 2000 && sp_reset_timings) {
@@ -284,7 +333,7 @@ int main(int argc, char **argv) {
         }
         prev_in = t_now;
         for (size_t i = 0; i < got; i++)
-            for (int c = 0; c < n; c++) out[i * n + c] = in[i];
+            for (int c = 0; c < n; c++) out[i * n + c] = in[i * in_ch + src[c]];
         err = NULL;
         sp_submit(sp, out, got * n * sizeof(short), &err);
         if (failed("звук", err)) continue;
@@ -311,6 +360,25 @@ int main(int argc, char **argv) {
             }
             last_t[slot] = t;
             printf("HIT %s\n", name);
+        }
+        if (sp_destroy && (samples += got) >= renew_after) {
+            for (size_t i = 0; i < got; i++)
+                quiet = abs(in[i * in_ch]) < 256 ? quiet + 1 : 0;
+            if (quiet < 16000 / 2 && samples < renew_after + max_wait) continue;
+
+            /* Сначала создаём замену. При ошибке продолжаем на старом
+             * детекторе и повторяем через 30 с. Дедупликация фраз сохраняется. */
+            err = NULL;
+            P next = sp_create(conf, 16000, n, types, false, &err);
+            quiet = 0;
+            if (failed("обновление", err) || !next) {
+                if (next) sp_destroy(next);
+                samples = renew_after - max_wait;
+                continue;
+            }
+            sp_destroy(sp);
+            sp = next;
+            samples = 0;
         }
     }
     return 0;

@@ -1,6 +1,6 @@
 //! Общие настройки панели. Учётные записи и протоколы подключений остаются у модулей.
 use super::{App, bad, ok, reply};
-use crate::settings::{MAX_TRAIN_LIMIT_MB, Profile, Prompt, Settings};
+use crate::settings::{ALICE_DUCK_DB, MAX_TRAIN_LIMIT_MB, MIC_BOOST_DB, MIC_GAIN_DB, Profile, Prompt, Settings};
 use axum::{
     Json,
     extract::{Query, State},
@@ -43,6 +43,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
+        "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
         "wake_reply_sound",
@@ -54,16 +55,23 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "mic_boost_db",
         "mic_gain_db",
         "smart_volume",
+        "smart_speaker_volume",
+        "music_eq",
+        "room_eq",
         "memory",
         "follow_up_s",
         "city",
         "timezone",
         "volume",
         "music_volume",
+        "alice_duck",
+        "alice_duck_db",
         "lan_only",
         "home_via",
         "home_use",
         "speaker_room",
+        "double_tap_scene",
+        "alarm_prep",
         "local_domain",
         "dev_mode",
         "language",
@@ -72,15 +80,28 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "train_voice_review",
         "train_limit_mb",
         "night",
+        "modes",
         "radio",
         "standalone_no_alice",
         "native_timers",
         "alarm_button_only",
+        "alarm_repeat",
+        "maintenance",
+        "music_source",
         "offline_home_commands",
-        "standalone_clock",
         "bio_enabled",
+        "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
+        "bt_name",
+        "bt_mode",
+        "bt_codec_quality",
+        "bt_auto_connect",
+        "bt_active_mac",
+        "bt_route_mic",
+        "bt_route_voice",
+        "bt_route_music",
+        "bt_route_sounds",
     ];
     let mut out = serde_json::to_value(&*s)?;
     for (k, v) in input {
@@ -95,6 +116,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 .as_bool()
                 .ok_or_else(|| invalid("radio должен быть true/false"))?)
             .into();
+        } else if k == "bio_thresholds" {
+            let map = v.as_object().ok_or_else(|| invalid("Ожидались пороги голоса по ассистентам"))?;
+            for (id, value) in map {
+                if !s.profiles.iter().any(|p| &p.id == id) {
+                    return Err(invalid("Ассистент не найден"));
+                }
+                if !value.as_f64().is_some_and(|x| (66.0..=100.0).contains(&x)) {
+                    return Err(invalid("Порог голоса — от 66 до 100"));
+                }
+                out[k][id] = value.clone();
+            }
         } else if ["vpn", "home_use"].contains(&k.as_str()) {
             let map = v
                 .as_object()
@@ -127,9 +159,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
-            if let Some(en) = obj.get("enabled") {
-                let enabled = en.as_bool().ok_or_else(|| invalid("led.enabled должен быть true/false"))?;
-                out[k]["enabled"] = enabled.into();
+            for key in ["enabled", "music", "eyes", "moods", "auto_brightness", "alice_animations"] {
+                if let Some(value) = obj.get(key) {
+                    let enabled = value.as_bool().ok_or_else(|| invalid(format!("led.{key} должен быть true/false")))?;
+                    out[k][key] = enabled.into();
+                    updated = true;
+                }
+            }
+            if let Some(value) = obj.get("eye_style") {
+                let value = value.as_str().filter(|v| crate::settings::EYE_STYLES.contains(v))
+                    .ok_or_else(|| invalid("Глаза — small, big или wave"))?;
+                out[k]["eye_style"] = value.into();
                 updated = true;
             }
             if let Some(st) = obj.get("style") {
@@ -140,8 +180,44 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 out[k]["style"] = style.into();
                 updated = true;
             }
+            if let Some(mode) = obj.get("music_mode") {
+                let mode: crate::settings::MusicLedMode = serde_json::from_value(mode.clone())
+                    .map_err(|_| invalid("Неизвестный режим подсветки музыки"))?;
+                out[k]["music_mode"] = json!(mode);
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_color") {
+                let value = value.as_str().filter(|v| color(v))
+                    .ok_or_else(|| invalid("Цвет подсветки музыки — #rrggbb"))?;
+                out[k]["music_color"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("brightness") {
+                let value = value.as_i64().filter(|v| (5..=100).contains(v))
+                    .ok_or_else(|| invalid("Яркость кольца — от 5 до 100"))?;
+                out[k]["brightness"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_brightness") {
+                let value = value.as_i64().filter(|v| (5..=100).contains(v))
+                    .ok_or_else(|| invalid("Яркость подсветки музыки — от 5 до 100"))?;
+                out[k]["music_brightness"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("alice_preset") {
+                let preset: crate::settings::AliceSpectrum = serde_json::from_value(value.clone())
+                    .map_err(|_| invalid("Неизвестный эффект подсветки Алисы"))?;
+                out[k]["alice_preset"] = json!(preset);
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_display") {
+                let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
+                    .map_err(|_| invalid("Неизвестный эквалайзер дисплея"))?;
+                out[k]["music_display"] = json!(value);
+                updated = true;
+            }
             if !updated {
-                return Err(invalid("Нужно led.enabled или led.style"));
+                return Err(invalid("Нет настроек подсветки для изменения"));
             }
         } else {
             out[k] = v.clone();
@@ -158,12 +234,25 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     if !["alice", "jarvis"].contains(&next.home_via.as_str()) {
         return Err(invalid("Неизвестный способ управления домом"));
     }
+    if !["sink", "source"].contains(&next.bt_mode.as_str()) {
+        return Err(invalid("Неизвестный режим Bluetooth"));
+    }
+    if !["auto", "xq+", "xq", "high", "medium"].contains(&next.bt_codec_quality.as_str()) {
+        return Err(invalid("Неизвестное качество кодека Bluetooth"));
+    }
+    next.bt_name = next.bt_name.trim().into();
+    if !next.bt_name.is_empty() && crate::bluetooth::clean_name(&next.bt_name).is_none() {
+        return Err(invalid("Имя Bluetooth — 1–32 символа без спецсимволов"));
+    }
     next.wake_sensitivity = next.wake_sensitivity.clamp(1, 10);
-    next.mic_boost_db = next.mic_boost_db.clamp(0, 18);
-    next.mic_gain_db = next.mic_gain_db.clamp(0, 30);
+    next.mic_boost_db = next.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
+    next.mic_gain_db = next.mic_gain_db.clamp(MIC_GAIN_DB.0, MIC_GAIN_DB.1);
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
     next.volume = next.volume.clamp(0, 100);
     next.music_volume = next.music_volume.clamp(10, 100);
+    next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
+    next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
+    next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
     if next.gemini_voice_likes.len() > 100 {
         return Err(invalid("Слишком много понравившихся голосов (больше 100)"));
@@ -186,11 +275,30 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.gemini_voice_likes = likes;
     next.city = next.city.trim().into();
     next.speaker_room = next.speaker_room.trim().into();
+    next.alarm_prep.minutes = next.alarm_prep.minutes.clamp(1, 60);
+    if next.alarm_prep.devices.len() > 32 || !next.alarm_prep.devices.iter().all(|id| {
+        id.len() <= 255 && matches!(id.split_once('.'), Some(("light" | "switch" | "input_boolean" | "cover", name))
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    }) {
+        return Err(invalid("Перед будильником можно выбрать только свет и шторы"));
+    }
+    let scene = &next.double_tap_scene;
+    if !scene.is_empty()
+        && !(scene.len() <= 255 && scene.starts_with("scene.")
+            && scene.bytes().all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b)))
+    {
+        return Err(invalid("Выберите сцену"));
+    }
     next.local_domain = crate::mdns::sanitize_label(&next.local_domain).map_err(invalid)?;
     for time in [&next.night.from, &next.night.to] {
         if !time.is_empty() && crate::settings::hhmm(time).is_none() {
             return Err(invalid("Время ночного режима — HH:MM"));
         }
+    }
+    if crate::settings::hhmm(&next.modes.from).is_none() || crate::settings::hhmm(&next.modes.to).is_none()
+        || next.modes.brightness > 100
+        {
+        return Err(invalid("Проверьте время, яркость и точку будильника."));
     }
     next.night.fill();
     *s = next;
@@ -203,6 +311,9 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     let s = app.store.get();
     crate::jlog::set_timezone(&s.timezone);
     app.engine.leds.configure(&s.led_for());
+    crate::mp3_stream::set_eq(s.music_eq);
+    crate::mp3_stream::set_room(s.room_eq);
+    crate::bluetooth::sync_settings(&s);
     if v.get("standalone_no_alice").is_some() {
         app.engine.listener.request_reload();
     }
@@ -283,6 +394,9 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         }
     }
     p.engine = p.engine.trim().into();
+    if !crate::plugin_voice::RESERVED.contains(&p.engine.as_str()) && !crate::plugins::valid_id(&p.engine) {
+        return bad("Неверный голосовой движок");
+    }
     p.stt_engine = p.stt_engine.trim().into();
     p.llm_engine = p.llm_engine.trim().into();
     p.tts_engine = p.tts_engine.trim().into();
@@ -350,12 +464,25 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         }
     }
     if !p.is_classic() && p.engine == "chatgpt" {
+        p.chatgpt_dot_id = p.chatgpt_dot_id.trim().to_owned();
+        if !p.chatgpt_dot_id.is_empty() && !crate::chatgpt::valid_dot_id(&p.chatgpt_dot_id) {
+            return bad("Укажите ID Dot без ссылки и пробелов.");
+        }
         let Some(voice) = crate::chatgpt::voice(&p.voice) else { return bad("Этот голос недоступен для подписки ChatGPT") };
         p.voice = voice;
+    }
+    if p.engine == "gemini" || (p.is_classic() && p.llm_engine == "gemini") {
+        p.gemini_agent_id = p.gemini_agent_id.trim().to_owned();
+        if !p.gemini_agent_id.is_empty() && !crate::gemini_agent::valid_agent_id(&p.gemini_agent_id) {
+            return bad("Укажите ID агента Gemini без пробелов и ссылок.");
+        }
+    } else {
+        p.gemini_agent_id.clear();
     }
     let result = app.store.update(|s| save_profile_in_store(s, &app.data_dir, &mut p));
     match result {
         Ok(()) => {
+            crate::gemini_agent::reset_session(&p.id);
             app.engine.listener.request_reload();
             reply(StatusCode::OK, json!({"ok":true,"id":p.id}))
         }
@@ -377,6 +504,7 @@ pub async fn delete_profile(
         Ok(())
     }) {
         Ok(()) => {
+            crate::gemini_agent::reset_session(id);
             app.engine.listener.request_reload();
             ok()
         }
@@ -397,6 +525,7 @@ pub async fn active(State(app): State<App>, Json(v): Json<Value>) -> Response {
         Ok(())
     }) {
         Ok(()) => {
+            app.engine.reset_last_profile();
             app.engine.leds.configure(&app.store.with(|s| s.led_for()));
             ok()
         }
@@ -474,8 +603,21 @@ mod tests {
         let block = &src[src.find("const ALLOWED: &[&str] = &[").unwrap()..];
         let block = &block[..block.find("];").unwrap()];
         let state = include_str!("state.rs");
-        // эти панель читает из других ответов
-        let elsewhere = ["dev_mode", "train_voice_review", "train_limit_mb"];
+        // эти панель читает из других ответов (/api/bluetooth и др.)
+        let elsewhere = [
+            "dev_mode",
+            "train_voice_review",
+            "train_limit_mb",
+            "bt_name",
+            "bt_mode",
+            "bt_codec_quality",
+            "bt_auto_connect",
+            "bt_active_mac",
+            "bt_route_mic",
+            "bt_route_voice",
+            "bt_route_music",
+            "bt_route_sounds",
+        ];
         let keys: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
         assert!(keys.contains(&"wake_reply_instant"));
         for key in keys {
@@ -484,6 +626,29 @@ mod tests {
                 "/api/state не отдаёт настройку {key}"
             );
         }
+    }
+
+    #[test]
+    fn double_tap_takes_only_a_scene() {
+        let mut s = Settings::default();
+        assert!(s.double_tap_scene.is_empty(), "по умолчанию выключено");
+        patch_settings(&mut s, &json!({"double_tap_scene": "scene.evening"})).unwrap();
+        for bad in ["script.open_gate", "lock.front", "scene.a b"] {
+            assert!(patch_settings(&mut s, &json!({"double_tap_scene": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(s.double_tap_scene, "scene.evening");
+    }
+
+    #[test]
+    fn alarm_prep_takes_only_lights_and_covers() {
+        let mut s = Settings::default();
+        assert!(s.alarm_prep.devices.is_empty() && !s.alarm_prep.summary, "по умолчанию выключено");
+        patch_settings(&mut s, &json!({"alarm_prep": {"minutes": 200, "devices": ["light.bed", "cover.blind"], "summary": true}})).unwrap();
+        assert_eq!(s.alarm_prep.minutes, 60);
+        for bad in ["lock.front", "scene.evening", "light."] {
+            assert!(patch_settings(&mut s, &json!({"alarm_prep": {"devices": [bad]}})).is_err(), "{bad}");
+        }
+        assert_eq!(s.alarm_prep.devices, ["light.bed", "cover.blind"]);
     }
 
     #[test]
@@ -498,6 +663,20 @@ mod tests {
     }
 
     #[test]
+    fn music_mode_is_shared_across_profiles_without_alice() {
+        let mut s = Settings::default();
+        s.standalone_no_alice = true;
+        for (mode, count) in [("cover_three", 3), ("gradient", 1), ("cover_one", 1), ("cover_two", 2)] {
+            patch_settings(&mut s, &json!({"led":{"music_mode":mode}})).unwrap();
+            assert_eq!(s.led_for().music_mode.cover_count(), Some(count));
+            let saved = serde_json::to_value(&s).unwrap();
+            assert_eq!(saved["led"]["music_mode"], mode);
+            s = serde_json::from_value(saved).unwrap();
+            assert_eq!(json!(s.led_for().music_mode), mode);
+        }
+    }
+
+    #[test]
     fn patch_preserves_secrets_and_other_switches() {
         let mut s = Settings::default();
         s.timezone = "Europe/Minsk".into();
@@ -507,12 +686,14 @@ mod tests {
         s.vpn.insert("chatgpt".into(), true);
         patch_settings(
             &mut s,
-            &json!({"vpn":{"youtube":true},"volume":300,"music_volume":5,"radio":false,"wake_reply_enabled":false,"train_voice_review":true}),
+            &json!({"vpn":{"youtube":true},"volume":300,"music_volume":5,"alice_duck":false,"alice_duck_db":99,"radio":false,"wake_reply_enabled":false,"train_voice_review":true}),
         )
         .unwrap();
         assert_eq!(s.password_hash, "secret");
         assert_eq!(s.volume, 100);
         assert_eq!(s.music_volume, 10);
+        assert!(!s.alice_duck);
+        assert_eq!(s.alice_duck_db, 30);
         assert_eq!(s.train_limit_mb, 100);
         assert!(s.radio_off);
         assert!(!s.wake_reply_enabled);

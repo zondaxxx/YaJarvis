@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
 fn mem(app: &App) -> Option<Arc<Memory>> {
-    app.engine.tools.memory.clone()
+    let scope = app.store.with(|s| s.memory.separate.then(|| s.active_profile().id));
+    app.engine.tools.memory.as_ref().map(|m| m.scoped(scope.as_deref()))
 }
 
 fn body<T: for<'de> Deserialize<'de>>(b: &Bytes) -> Option<T> {
@@ -34,11 +35,16 @@ pub async fn put(State(app): State<App>, b: Bytes) -> Response {
     #[derive(Deserialize)]
     struct Req {
         profile: Option<String>,
+        base_profile: Option<String>,
         summary: Option<String>,
     }
     let (Some(m), Some(req)) = (mem(&app), body::<Req>(&b)) else { return bad("пустой запрос") };
     if let Some(p) = req.profile {
-        if let Err(e) = m.set_profile(&p) {
+        let result = match req.base_profile {
+            Some(base) => m.set_profile_if_current(Some(&base), &p),
+            None => m.set_profile(&p),
+        };
+        if let Err(e) = result {
             return bad(e);
         }
         log::info!("память: досье изменено в панели");
@@ -112,6 +118,7 @@ pub async fn new_chat(State(app): State<App>, Query(q): Query<HashMap<String, St
     } else {
         m.reset();
     }
+    crate::gemini_agent::reset_all_sessions();
     reply(StatusCode::OK, json!({"ok": true}))
 }
 

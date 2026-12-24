@@ -11,6 +11,8 @@
  *    и пересылает выбранный канал (по умолчанию vqe_0 = 6 для >=7 каналов, иначе автовыбор активного
  *    или JARVIS_MIC_CHANNEL="alsa:<ch>") в тот же сокет 10 мс s16le 16 кГц.
  *
+ * 3) На прошивках без FLAC не даёт настройкам с сервера уронить Алису (см. flac_fix.h).
+ *
  * Правила: оригинальный результат, буфер и errno не меняются; отправка неблокирующая —
  * если jarvisd не запущен или не успевает, штатная Алиса этого не замечает.
  *
@@ -22,14 +24,18 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#include "flac_fix.h"
 
 typedef void *(*vqe_output_fn)(void *, unsigned int, unsigned int, const float **, size_t *);
 typedef int (*alsa_open_fn)(void **, const char *, int, int);
@@ -72,6 +78,8 @@ static unsigned int want_kind = 6, want_index = 0; /* JARVIS_MIC_CHANNEL="6:0" �
 static char seen_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
 static char diag_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
 static unsigned int dgram_notes;
+static unsigned int dgram_last;
+static unsigned int dgram_lines;
 static unsigned char seen[16][8];
 
 #define ALSA_SLOTS 8
@@ -222,8 +230,22 @@ static void setup(void) {
         float v = strtof(g, NULL);
         if (v > 0.05f && v < 20.0f) gain = v;
     }
-    /* Опциональный сырой микрофон (kind=1, index=0) для будущей локальной контрактивации. */
-    raw_sock = open_dgram(getenv("JARVIS_RAW_MIC_SOCKET"), &raw_dest, &raw_dest_len);
+    /* Опциональный сырой микрофон (kind=1, index=0) для контрактивации и акустической калибровки. */
+    const char *raw_path = getenv("JARVIS_RAW_MIC_SOCKET");
+    char raw_buf[sizeof raw_dest.sun_path];
+    if ((!raw_path || !*raw_path) && path && *path) {
+        const char *slash = strrchr(path, '/');
+        if (slash) {
+            size_t dir_len = (size_t)(slash - path);
+            static const char raw_name[] = "/raw_mic.sock";
+            if (dir_len + sizeof raw_name <= sizeof raw_buf) {
+                memcpy(raw_buf, path, dir_len);
+                memcpy(raw_buf + dir_len, raw_name, sizeof raw_name);
+                raw_path = raw_buf;
+            }
+        }
+    }
+    raw_sock = open_dgram(raw_path, &raw_dest, &raw_dest_len);
 }
 
 static void ensure_setup(void) {
@@ -239,12 +261,65 @@ static void ensure_setup(void) {
     }
 }
 
+struct ff_image {
+    uintptr_t base;
+    int count;
+    struct ff_seg segs[8];
+};
+
+/* Первым dl_iterate_phdr отдаёт саму программу — её и берём. */
+static int main_image(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct ff_image *image = data;
+    image->base = info->dlpi_addr;
+    for (int i = 0; i < info->dlpi_phnum && image->count < 8; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_R) || (ph->p_flags & PF_W)) continue;
+        struct ff_seg *seg = &image->segs[image->count++];
+        seg->vaddr = ph->p_vaddr;
+        seg->data = (const unsigned char *)(info->dlpi_addr + ph->p_vaddr);
+        seg->size = ph->p_filesz;
+        seg->exec = (ph->p_flags & PF_X) != 0;
+    }
+    return 1;
+}
+
+static int write_code(unsigned char *at, const unsigned char *bytes, size_t len) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return -1;
+    uintptr_t from = (uintptr_t)at & ~(uintptr_t)(page - 1);
+    size_t size = (uintptr_t)at + len - from;
+    if (mprotect((void *)from, size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return -1;
+    memcpy(at, bytes, len);
+    __builtin___clear_cache((char *)at, (char *)at + len);
+    mprotect((void *)from, size, PROT_READ | PROT_EXEC);
+    return 0;
+}
+
+/* Потоков ещё нет: конструктор идёт до main, настройки с сервера придут позже. */
+static void fix_flac_format(void) {
+    struct ff_image image = {0};
+    struct ff_patch patch;
+    dl_iterate_phdr(main_image, &image);
+    const char *result;
+    switch (ff_find(image.segs, image.count, sizeof(void *) == 8, &patch)) {
+        case FF_FOUND:
+            result = write_code((unsigned char *)(image.base + patch.vaddr), patch.bytes, patch.len) == 0
+                ? "flac fixed\n" : "flac write_failed\n";
+            break;
+        case FF_UNKNOWN: result = "flac unknown_code\n"; break;
+        default: result = "flac not_needed\n"; break;
+    }
+    append_diag_line(result, strlen(result));
+}
+
 __attribute__((constructor)) static void vqe_tap_ctor(void) {
     const char *path = getenv("JARVIS_MIC_SOCKET");
     if (!path || !*path) path = getenv("ALICE_CAPTURE_SOCKET");
     if (!path || !*path) return;
     ensure_setup();
     if (!active_proc) return;
+    fix_flac_format();
     resolve_alsa_syms();
     char line[96];
     int n = snprintf(line, sizeof line, "init vqe_sym=%d force_alsa=%d alsa=%d%d%d\n",
@@ -281,8 +356,16 @@ static void note_dgram(ssize_t written) {
         case EAGAIN: case ENOBUFS: flag = 8u; break;
         default: flag = 16u; break;
     }
-    if (__atomic_load_n(&dgram_notes, __ATOMIC_RELAXED) & flag) return;
-    if (__atomic_fetch_or(&dgram_notes, flag, __ATOMIC_RELAXED) & flag) return;
+    /* Пишем каждую смену состояния, а не только первую: по последней строке видно, доходит ли звук
+     * после перезапуска jarvisd (#151). Переполнение очереди мигает постоянно — его отмечаем один раз. */
+    if (flag == 8u) {
+        if (__atomic_load_n(&dgram_notes, __ATOMIC_RELAXED) & flag) return;
+        if (__atomic_fetch_or(&dgram_notes, flag, __ATOMIC_RELAXED) & flag) return;
+    } else {
+        if (__atomic_load_n(&dgram_last, __ATOMIC_RELAXED) == flag) return;
+        if (__atomic_exchange_n(&dgram_last, flag, __ATOMIC_RELAXED) == flag) return;
+        if (__atomic_fetch_add(&dgram_lines, 1, __ATOMIC_RELAXED) >= 64) return;
+    }
     char line[64];
     int n = snprintf(line, sizeof line, "socket send errno=%d\n", error);
     if (n > 0) append_diag_line(line, (size_t)n);
@@ -490,6 +573,11 @@ static void capture_alsa(void *pcm, const void *interleaved, const void **nonint
         if (autopick_len) append_seen_line(autopick_line, autopick_len);
         for (size_t p = 0; p < out_pkt_cnt; p++) {
             send_s16_pkt(out_pkts[p], out_pkt_lens[p]);
+            if (raw_sock >= 0) {
+                (void)sendto(raw_sock, out_pkts[p], out_pkt_lens[p] * sizeof(short),
+                             MSG_DONTWAIT | MSG_NOSIGNAL,
+                             (const struct sockaddr *)&raw_dest, raw_dest_len);
+            }
         }
 
         off += chunk;
@@ -514,7 +602,8 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned 
             note_channel(kind, index, *frames);
             if (kind == want_kind && index == want_index) {
                 send_pcm_dgram(sock, &dest, dest_len, *data, *frames, gain);
-            } else if (raw_sock >= 0 && kind == 1 && index == 0) {
+            }
+            if (raw_sock >= 0 && kind == 1 && index == 0) {
                 send_pcm_dgram(raw_sock, &raw_dest, raw_dest_len, *data, *frames, 1.0f);
             }
         }

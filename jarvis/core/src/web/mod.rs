@@ -1,6 +1,7 @@
 //! Веб-настройки на самой колонке (http://<ip колонки>:8080). Та же панель и тот же API, что у Go-версии.
 //! Защита:
-//!   - пароль (bcrypt), сессия — подписанная cookie (HttpOnly, SameSite=Strict), 30 дней;
+//!   - пароль (bcrypt), сессия — подписанная cookie (HttpOnly, SameSite=Strict), 30 дней с последнего
+//!     использования панели;
 //!   - перебор пароля: после 5 ошибок с адреса — пауза, растущая до 15 минут;
 //!   - только домашняя сеть (по умолчанию): запросы не из локальных адресов отклоняются;
 //!   - изменения только с заголовком X-Jarvis (форма с чужого сайта так не сможет);
@@ -12,12 +13,15 @@ pub(crate) mod backup;
 pub(crate) mod sale_prep;
 mod chatgpt;
 mod config;
-mod diagnostics;
+mod console;
+pub(crate) mod diagnostics;
 mod device;
 mod wake_profiles;
+mod yandex_login;
 mod training;
 mod ha_bridge;
 mod homeassistant;
+mod home;
 mod home_vendor;
 mod keys;
 mod memory;
@@ -25,6 +29,8 @@ mod music;
 mod plugins;
 mod remote_access;
 mod standalone;
+mod system_sounds;
+pub(crate) use standalone::set_no_alice;
 pub mod state;
 pub(crate) mod station;
 mod talk;
@@ -126,6 +132,14 @@ pub fn vol() -> i64 {
     crate::speakervol::speaker_volume().unwrap_or(-1)
 }
 
+/// Громкость колонки для панели: уровень 0..10 и проценты 0..100 (-1 — неизвестна).
+pub fn vol_pair() -> (i64, i64) {
+    match crate::speakervol::speaker_percent() {
+        Some(pct) => ((pct + 5) / 10, pct),
+        None => (-1, -1),
+    }
+}
+
 /// Ответ JSON с кодом.
 pub fn reply(code: StatusCode, v: Value) -> Response {
     (code, Json(v)).into_response()
@@ -153,6 +167,11 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
         .route("/api/state", get(state::state))
+        .route("/api/hw/battery", post(device::battery))
+        .route("/api/sounds", get(system_sounds::list))
+        .route("/api/sounds/{id}", put(system_sounds::replace).delete(system_sounds::reset)
+            .layer(DefaultBodyLimit::max(crate::sounds::system::MAX_BYTES)))
+        .route("/api/sounds/{id}/play", post(system_sounds::play))
         .route("/api/security/access/{id}", put(remote_access::change))
         .route("/api/security/prepare-for-sale", post(sale_prep::prepare_for_sale))
         .route("/api/security/rebind-alice", post(sale_prep::rebind_alice))
@@ -162,8 +181,19 @@ pub fn router(app: App) -> Router {
         .route("/api/update/upload", put(update::upload).layer(DefaultBodyLimit::max(jarvis_station::MAX_BINARY as usize)))
         .route("/api/stats", get(diagnostics::stats))
         .route("/api/logs", get(diagnostics::logs))
+        .route("/api/logs/hardware", get(diagnostics::hardware))
         .route("/api/logs/report", get(diagnostics::report))
+        .route("/api/console/session", post(console::create))
+        .route("/api/console/stream", get(console::stream))
+        .route("/api/console/input", post(console::input))
+        .route("/api/console/resize", post(console::resize))
+        .route("/api/console/close", post(console::close))
         .route("/api/leds/preview", post(device::leds))
+        .route("/api/leds/mood", post(device::leds_mood))
+        .route("/api/leds/lamp", get(device::leds_lamp_get).post(device::leds_lamp))
+        .route("/api/leds/display/events", get(device::display_events))
+        .route("/api/leds/display/events/{id}", get(device::display_event_get).put(device::display_event_put).delete(device::display_event_delete))
+        .route("/api/leds/display/events/{id}/play", post(device::display_event_play))
         .route("/api/preview", post(talk::preview))
         .route("/api/preview/status", get(talk::preview_status))
         .route("/api/preview/cancel", post(talk::preview_cancel))
@@ -177,12 +207,22 @@ pub fn router(app: App) -> Router {
         .route("/api/eleven-keys", put(keys::eleven_pool))
         .route("/api/elevenlabs/voices", get(keys::eleven_voices))
         .route("/api/gemini/voices", get(keys::gemini_voices))
+        .route("/api/gemini/agents", get(keys::gemini_agents))
         .route("/api/tts/voices", get(keys::tts_voices))
         .route("/api/voices", post(keys::create_voice).delete(keys::delete_voice))
         .route("/api/profile", put(config::profile).delete(config::delete_profile))
         .route("/api/active", post(config::active))
         .route("/api/profiles/order", post(config::order))
         .route("/api/prompt", put(config::prompt).delete(config::delete_prompt))
+        .route("/api/home", get(home::get))
+        .route("/api/home/zigbee/permit", post(home::permit))
+        .route("/api/home/zigbee/debug", get(home::debug))
+        .route("/api/home/devices/{id}", put(home::update_device).delete(home::delete_device))
+        .route("/api/home/devices/{id}/control", post(home::control))
+        .route("/api/home/scenarios", post(home::save_scenario))
+        .route("/api/home/scenarios/try", post(home::try_action))
+        .route("/api/home/scenarios/{id}", delete(home::delete_scenario))
+        .route("/api/home/scenarios/{id}/run", post(home::run_scenario))
         .route("/api/home-assistant", get(homeassistant::get).put(homeassistant::put).delete(homeassistant::delete))
         .route("/api/home-assistant/scenes", post(homeassistant::create_scene))
         .route("/api/home-assistant/automations", get(homeassistant::automations).post(homeassistant::save_automation))
@@ -219,6 +259,7 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/{id}/enable", post(plugins::enable))
         .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))
+        .route("/api/plugins/{id}/icon", get(plugins::icon))
         .route("/api/plugins/{id}", delete(plugins::remove))
         .route("/api/onboarded", post(plugins::onboarded))
         .route("/api/talk", post(talk::talk))
@@ -232,12 +273,21 @@ pub fn router(app: App) -> Router {
         .route("/api/backup/restore", post(backup::restore).layer(DefaultBodyLimit::max(jarvis_station::backup::MAX_ZIP + 1)))
         .route("/api/stop", post(talk::stop))
         .route("/api/journal", get(talk::journal))
+        .route("/api/journal/{id}/heard", get(talk::heard))
         .route("/api/speaker/volume", post(talk::volume))
+        .route("/api/speaker/room", post(crate::acoustics::measure))
+        .route("/api/speaker/house",get(crate::multiroom::house::status).post(crate::multiroom::house::action))
+        .route("/api/speaker/group", get(crate::multiroom::status).post(crate::multiroom::configure))
         .route("/api/music", get(music::get).post(music::post))
         .route("/api/music/search", get(music::music_search))
+        .route("/api/music/suggest", get(music::music_suggest))
         .route("/api/youtube", put(music::set_cookies).delete(music::clear_cookies))
         .route("/api/youtube/login", post(music::youtube_login).delete(music::youtube_logout))
         .route("/api/youtube/library", get(music::youtube_library))
+        .route("/api/yandex-music/login", post(yandex_login::start).delete(yandex_login::cancel))
+        .route("/api/music/library", get(music::library))
+        .route("/api/yandex-music/accounts", get(music::yandex_music_accounts_get).post(music::yandex_music_accounts_post))
+        .route("/api/music/playlist/{id}", get(music::playlist))
         .route("/api/youtube/playlist/{id}", get(music::youtube_playlist))
         .route("/api/youtube/like", post(music::youtube_like))
         .route("/api/youtube/search", get(music::youtube_search))
@@ -276,6 +326,7 @@ pub fn router(app: App) -> Router {
                 .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
         )
         .route("/api/timers/{id}/sound/test", post(standalone::alarm_item_sound_test))
+        .route("/api/timers/snooze", post(standalone::timers_snooze))
         .route("/api/timers/dismiss", post(standalone::timers_dismiss))
         .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))
         .route("/api/wifi", get(standalone::wifi_get))
@@ -286,7 +337,10 @@ pub fn router(app: App) -> Router {
         .route("/api/wifi/setup/stop", post(standalone::wifi_setup_stop))
         .route("/api/wifi/{id}", delete(standalone::wifi_delete))
         .route("/api/bio", get(standalone::bio_list).post(standalone::bio_enroll))
+        .route("/api/bio/check", post(standalone::bio_check))
         .route("/api/bio/{id}", delete(standalone::bio_delete))
+        .route("/api/bio/{id}/samples/{sample}", delete(standalone::bio_sample_delete))
+        .route("/api/hw/room-eq", post(standalone::room_eq))
         .route("/api/hw/vqe", get(standalone::vqe_get))
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
@@ -409,6 +463,8 @@ async fn bind_listener_for(addr: &str, explicit: bool, model_id: &str) -> std::i
 pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> {
     let (listener, port, fallback) = bind_listener(addr, explicit).await?;
     remote_access::restore(&app.data_dir).await;
+    crate::multiroom::restore(&app).await;
+    crate::multiroom::house::start(&app);
     if let Some(ready) = std::env::var_os("JARVIS_READY_PATH") {
         let ready_path = std::path::Path::new(&ready);
         if let Some(dir) = ready_path.parent() {

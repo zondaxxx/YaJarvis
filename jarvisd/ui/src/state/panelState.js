@@ -3,6 +3,7 @@ import { api, esc } from "#helpers/core.js";
 
 export let S = null;
 export let journal = [];
+export let journalHasMore = false;
 
 export const speaker = writable(null);
 export const access = writable({ status: "loading" });
@@ -41,11 +42,18 @@ export async function readJournal(signal) {
   }
 
   journal = data.items || [];
+  journalHasMore = !!data.has_more;
   S.speaker.mic = data.mic;
+  if (typeof data.muted === "boolean") S.speaker.muted = data.muted;
   S.speaker.mic_why = data.mic_why || "";
   S.speaker.talking = data.talking;
   S.speaker.phase = data.phase || "";
   if (data.volume >= 0) S.speaker.volume = data.volume;
+  if (data.volume_pct >= 0) S.speaker.volume_pct = data.volume_pct;
+  if ((data.last_profile || null) !== (S.last_profile || null)) {
+    S.last_profile = data.last_profile || null;
+    speaker.set({ ...S });
+  }
   S.sys = data.sys || {};
   if (data.active && S.active !== data.active) {
     S.active = data.active;
@@ -82,6 +90,7 @@ export function wakeWordPhrase(wakeWord, state = S) {
 // Что сейчас делает колонка: вид кольца, заголовок и пояснение.
 export function speakerState() {
   const sp = S.speaker, word = S.settings.wake_word || "Джарвис";
+  if (sp.muted) return { ring: "mute", title: "Микрофон выключен", text: "Чтобы снова говорить, включите микрофон на колонке" };
   if (sp.talking) return { ring: "talk", title: "Идёт разговор", text: "Говорите — пока разговор открыт, звать по имени не нужно" };
   if (!sp.mic) return { ring: "off", title: "Микрофон не подключён", text: sp.mic_why ? `Колонка не присылает звук: ${sp.mic_why}. Подробности — в «Журнале».` : "Колонка не присылает звук. Проверьте, что она включена и установка завершилась." };
   const phrases = [];
@@ -166,6 +175,8 @@ export const engineName = (p) => {
   }
   if (!p.engine) return "Голос не настроен";
   if (!voiceEnabled(p.engine)) return "Голосовой плагин выключен";
+  const realtime = (S.realtime_plugins || []).find(({ id }) => id === p.engine);
+  if (realtime) return realtime.name;
   return ({ openai: "GPT-Live", live: "GPT-Live", gemini: "Gemini Live", chatgpt: "GPT-Live по подписке", grok: "Grok Voice", elevenlabs: "ElevenLabs", eleven_realtime: "ElevenLabs Live" })[p.engine] || "Голосовой плагин";
 };
 

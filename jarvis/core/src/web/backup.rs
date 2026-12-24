@@ -49,6 +49,7 @@ fn collect_root_files(data_dir: &Path, out: &mut BTreeSet<String>) {
             out.insert(name.to_string());
         }
     }
+    walk_dir(&data_dir.join("profile-memory"), "profile-memory", out);
     let pd = data_dir.join("plugins-data");
     if let Ok(entries) = fs::read_dir(pd) {
         for entry in entries.flatten() {
@@ -387,15 +388,20 @@ pub async fn restore(State(app): State<App>, body: Bytes) -> Response {
                     report.app_version,
                     report.pending_plugins.len()
                 );
-                if std::env::var_os("JARVIS_READY_PATH").is_some() {
+                let will_restart = app.updater.can_self_update();
+                if will_restart {
                     tokio::spawn(async move {
                         let _guard = guard;
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        crate::led::release_for_exit();
                         std::process::exit(0);
                     });
+                } else {
+                    for id in running { app.plugins.start(&id).await; }
                 }
                 reply(StatusCode::OK, json!({
                     "ok": true,
+                    "restarting": will_restart,
                     "schema_version": report.schema_version,
                     "app_version": report.app_version,
                     "files": report.files,

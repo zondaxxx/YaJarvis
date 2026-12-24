@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, plural, toast } from "#helpers/core.js";
+  import { trackDraft } from "#helpers/drafts.js";
   import {
     LIGHT_PRESETS,
     ago,
@@ -46,6 +47,7 @@
   } = $props();
 
   let automations = $derived(scenarioCatalog?.automations || []);
+  let editable = $derived(scenarioCatalog !== null && scenarioCatalog.editable !== false);
   let haRooms = $derived(scenarioCatalog?.rooms || []);
   let autosLoaded = $derived(scenarioCatalog !== null);
   let vosk = $state.raw(null);
@@ -64,6 +66,10 @@
   let sceneName = $state("");
   let sceneFilter = $state("");
   let selected = $state({});
+  let builder = $state(null);
+  onMount(() => trackDraft(() => Boolean(sceneName.trim()) || Object.keys(selected).length > 0, (url) => url.pathname === "/home-assistant"));
+  // Конструктор правила при переключении уничтожается: сначала спрашиваем про несохранённое.
+  const leaveRule = () => creator !== "rule" || !builder || builder.canClose();
   let sceneBusy = $state(false);
   let sceneError = $state("");
 
@@ -161,12 +167,14 @@
   let pickedCount = $derived(Object.keys(selected).length);
 
   function openNewRule() {
+    if (!leaveRule()) return;
     const wasEditing = Boolean(editingRule);
     editingRule = null;
     creator = creator === "rule" && !wasEditing ? null : "rule";
   }
 
   function openEditRule(a) {
+    if (!(creator === "rule" && editingRule?.id === a.id) && !leaveRule()) return;
     editingRule = a;
     creator = "rule";
     window.scrollTo?.({ top: 0, behavior: "smooth" });
@@ -297,10 +305,11 @@
       const res = await api("POST", "/api/say", {
         text: "Создай в Home Assistant сценарий: " + text,
         speak: false,
+        wait: true,
       });
-      aiNote = res?.reply || res?.text || res?.message || "Готово";
+      // Что получилось, говорит сам ассистент: отказ не выдаём за успех.
+      aiNote = res?.reply || "Ассистент ничего не ответил. Проверьте список сценариев.";
       aiPrompt = "";
-      toast("Сценарий создан");
       await oncreated?.();
     } catch (err) {
       aiError = err.message;
@@ -312,25 +321,29 @@
 </script>
 
 <section class="hero-bar">
-  <div class="cta-group">
-    <button type="button" class="btn primary" onclick={openNewRule}>
-      {@html svg("plus", "ti")} Создать сценарий «Если → То»
-    </button>
-    <button
-      type="button"
-      class={creator === "scene" ? "btn" : "btn ghost"}
-      onclick={() => { editingRule = null; creator = creator === "scene" ? null : "scene"; }}
-    >
-      + Быстрая сцена
-    </button>
-    <button
-      type="button"
-      class={creator === "ai" ? "btn" : "btn ghost"}
-      onclick={() => { editingRule = null; creator = creator === "ai" ? null : "ai"; }}
-    >
-      {@html svg("sparkles", "ti")} Описать словами (ИИ)
-    </button>
-  </div>
+  {#if editable}
+    <div class="cta-group">
+      <button type="button" class="btn sm" onclick={openNewRule}>
+        {@html svg("plus", "ti")} Сценарий «Если → То»
+      </button>
+      <button
+        type="button"
+        class={["btn sm", creator !== "scene" && "ghost"]}
+        onclick={() => { if (!leaveRule()) return; editingRule = null; creator = creator === "scene" ? null : "scene"; }}
+      >
+        + Быстрая сцена
+      </button>
+      <button
+        type="button"
+        class={["btn sm", creator !== "ai" && "ghost"]}
+        onclick={() => { if (!leaveRule()) return; editingRule = null; creator = creator === "ai" ? null : "ai"; }}
+      >
+        {@html svg("sparkles", "ti")} Описать словами (ИИ)
+      </button>
+    </div>
+  {:else if scenarioCatalog !== null}
+    <p class="note">Этот сервер только выполняет команды и не сохраняет новые сценарии из Джарвиса. Свой сценарий добавьте в сценариях колонки.</p>
+  {/if}
 
   {#if vosk}
     {#if vosk.ok}
@@ -348,6 +361,7 @@
 {#if creator === "rule"}
   {#key editingRule?.id || "new"}
     <RuleBuilder
+      bind:this={builder}
       {entities}
       {areas}
       {haRooms}
@@ -530,7 +544,11 @@
 {:else if (autosLoaded || filter === "manual") && visibleAutomations.length === 0 && visibleManual.length === 0}
   <div class="empty">
     <b>{counts.all === 0 ? "Сценариев пока нет" : "Ничего не нашлось"}</b>
-    <p>{counts.all === 0 ? "Нажмите «+ Создать сценарий «Если → То»», чтобы настроить первое правило." : "Попробуйте сбросить поиск или выбрать другой фильтр."}</p>
+    {#if counts.all !== 0}
+      <p>Попробуйте сбросить поиск или выбрать другой фильтр.</p>
+    {:else if editable}
+      <p>Нажмите «+ Создать сценарий «Если → То»», чтобы настроить первое правило.</p>
+    {/if}
   </div>
 {:else}
   {#if visibleAutomations.length > 0}

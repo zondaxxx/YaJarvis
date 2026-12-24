@@ -48,6 +48,7 @@ pub struct VoiceOptions {
     pub proxy: Option<Arc<Proxy>>,
     pub allow_failover: bool,
     pub eleven_fallbacks: Vec<(String, String)>,
+    pub speaker: Option<crate::bio::Speaker>,
 }
 
 impl Default for VoiceOptions {
@@ -58,6 +59,7 @@ impl Default for VoiceOptions {
             proxy: None,
             allow_failover: true,
             eleven_fallbacks: Vec::new(),
+            speaker: None,
         }
     }
 }
@@ -73,7 +75,7 @@ fn max_samples_per_tick(provider_id: &str, samples_per_tick: usize) -> usize {
 
 pub struct Voice {
     id: String,
-    dialog: Dialog,
+    dialog: Arc<Dialog>,
     rt: tokio::runtime::Handle,
     pending: Mutex<Vec<i16>>,
     output: Mutex<Option<SyncSender<Vec<i16>>>>,
@@ -116,8 +118,8 @@ impl Voice {
         journal: Arc<Journal>,
         settings: Settings,
         profile: Profile,
-        instructions: String,
-        opts: VoiceOptions,
+        mut instructions: String,
+        mut opts: VoiceOptions,
     ) -> Arc<Self> {
         let id = match profile.engine.as_str() {
             "" | "live" => "openai",
@@ -130,7 +132,7 @@ impl Voice {
         let (commands, command_rx) = tokio::sync::mpsc::channel(16);
         let me = Arc::new(Self {
             id: id.clone(),
-            dialog: Dialog::new(journal, &id, &profile.live_model),
+            dialog: Arc::new(Dialog::new(journal, &id, &profile.live_model)),
             rt: rt.clone(),
             pending: Mutex::default(),
             output: Mutex::new(Some(tx)),
@@ -144,6 +146,11 @@ impl Voice {
         });
         let run = me.clone();
         rt.spawn(async move {
+            let note = crate::bio::speaker_note(opts.speaker.take()).await;
+            instructions.push_str(&note);
+            for (_, text) in &mut opts.eleven_fallbacks {
+                text.push_str(&note);
+            }
             let result = tokio::select! {
                 result = run.run(host, tools, settings, profile, instructions, ready.clone(), command_rx, opts) => result,
                 _ = run.close.notified() => Ok(()),
@@ -472,12 +479,15 @@ impl Voice {
             return Err(failure.detail);
         }
 
-        let total = candidates.len();
         'cand: for (attempt_idx, cand) in candidates.iter().enumerate() {
             if self.cancelled.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let next_cand = candidates.get(attempt_idx + 1);
+            // A previous model can have placed this entire key on hold.
+            let available = |candidate: &crate::gemini_pool::Candidate| opts.gemini_pool.as_ref()
+                .is_none_or(|pool| pool.available(&candidate.key, &candidate.model, now_unix()));
+            if !available(cand) { continue; }
+            let next_cand = || candidates[attempt_idx + 1..].iter().find(|c| available(c));
             let mut search = tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
             loop {
             let socket = match Link::open(provider.clone(), &cand.key, Value::Null).await {
@@ -494,11 +504,12 @@ impl Voice {
                             tz,
                         )
                     {
+                        let next_cand = next_cand();
                         log_gemini_switch(&ev.summary, &cand.model, next_cand, opts.allow_failover);
                         if opts.allow_failover && next_cand.is_some() {
                             continue 'cand;
                         }
-                        let final_failure = if attempt_idx + 1 >= total {
+                        let final_failure = if next_cand.is_none() {
                             pool.all_exhausted_failure(&all_keys, &models, now_unix(), tz)
                         } else {
                             failure
@@ -591,11 +602,12 @@ impl Voice {
                             tz,
                         )
                     {
+                        let next_cand = next_cand();
                         log_gemini_switch(&ev.summary, &cand.model, next_cand, opts.allow_failover);
                         if opts.allow_failover && next_cand.is_some() {
                             continue 'cand;
                         }
-                        let final_failure = if attempt_idx + 1 >= total {
+                        let final_failure = if next_cand.is_none() {
                             pool.all_exhausted_failure(&all_keys, &models, now_unix(), tz)
                         } else {
                             failure
@@ -667,6 +679,10 @@ impl Voice {
         let mut gemini_turn_grounded = false;
         let mut gemini_turn_interrupted = false;
         let mut gemini_nudged_turn = 0i64;
+        // Gemini Live продолжает говорить после каждого ответа инструмента. Если модель вызвала
+        // несколько инструментов сразу (настроение + музыка), отдельные ответы дают два одинаковых
+        // ответа подряд — поэтому отдаём их одним сообщением, когда закончатся все.
+        let mut gemini_responses: Vec<Value> = Vec::new();
         let mut diag = SessionDiag::new(
             &self.id,
             initial_input_rate.unwrap_or(if matches!(self.id.as_str(), "grok" | "elevenlabs") {
@@ -698,6 +714,13 @@ impl Voice {
                         music_turn_id = turn_id;
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
+                    if tasks.is_empty() && self.dialog.user_turns()==1
+                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
+                        && !outcome.starts_with("Команду обрабатывает") && !outcome.ends_with('?')
+                        && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
+                    {
+                        self.dialog.request_close_after_reply();
+                    }
                     if self.dialog.stop_requested() {
                         return Ok(());
                     }
@@ -716,6 +739,15 @@ impl Voice {
                         } else if let Some(out_slot) = value.pointer_mut("/item/output") {
                             *out_slot = Value::String(short_hint);
                         }
+                    }
+                    if self.id == "gemini" {
+                        if let Some(items) = value.pointer("/toolResponse/functionResponses").and_then(Value::as_array) {
+                            gemini_responses.extend(items.iter().cloned());
+                        }
+                        if !tasks.is_empty() {
+                            continue;
+                        }
+                        value = json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}});
                     }
                     send(&mut socket, value).await?;
                     if self.id != "gemini" && (self.id != "elevenlabs" || tasks.is_empty()) {
@@ -739,6 +771,7 @@ impl Voice {
                         pcm.resize(SAMPLES_PER_TICK, 0);
                     }
                     let has_signal = pcm.iter().any(|&s| s != 0);
+                    self.dialog.sent_audio(&pcm);
                     if diag.input_rate == 24_000 {
                         let input = up.run(&pcm);
                         pcm = input.iter().skip(phase).step_by(2).copied().collect();
@@ -841,11 +874,13 @@ impl Voice {
                     }
                     if kind == "input_audio_buffer.speech_started" {
                         diag.speech_started += 1;
-                        self.dialog.heard_input(std::time::Instant::now());
+                        self.dialog.confirmed_speech(std::time::Instant::now());
                     }
                     if should_interrupt_on_event(kind, speaking, &event) {
                         log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });
-                        self.dialog.mute();
+                        // Gemini ends the interrupted turn on the wire. Muting until a
+                        // transcript arrives can swallow the next short reply entirely.
+                        if !gemini { self.dialog.mute(); }
                         self.interrupted.store(true, Ordering::SeqCst);
                         speaking = false;
                         gemini_turn_interrupted = true;
@@ -898,7 +933,9 @@ impl Voice {
                             }
                             music_turn.note_other();
                         }
-                        for part in content.pointer("/modelTurn/parts").and_then(Value::as_array).into_iter().flatten() {
+                        for part in content.pointer("/modelTurn/parts")
+                            .filter(|_| content["interrupted"] != true)
+                            .and_then(Value::as_array).into_iter().flatten() {
                             if let Some(data) = part.pointer("/inlineData/data").and_then(Value::as_str) {
                                 self.audio(data).await?;
                                 speaking = true;
@@ -995,7 +1032,9 @@ impl Voice {
                         let Some(tools) = tools.clone() else { continue };
                         let id = self.id.clone();
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
-                        if declared {
+                        let dialog = self.dialog.clone();
+                        let turn_id = dialog.user_turn_snapshot().turn_id;
+                        if declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action")) {
                             self.dialog.note_tool_call();
                         }
                         self.dialog.working(1);
@@ -1003,13 +1042,44 @@ impl Voice {
                         let handle = tasks.spawn(async move {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
+                            let vacuum = crate::tools::ha_starts_cleaning(&name, &arguments);
                             log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
-                            let limit = if name == "play_music" { 35 } else { 15 };
+                            let limit = match name.as_str() { "play_music" => 35, "ask_gemini_agent" => 100, _ => 15 };
                             let music = declared && name == "play_music";
                             if music {
                                 music_loading.fetch_add(1, Ordering::SeqCst);
                             }
-                            let result = if declared {
+                            // Keep reading the websocket while waiting for the end of the phrase.
+                            // Taking the cloud claim before this point could create a second timer
+                            // here while the full request is being delivered to the named speaker.
+                            let mut missing_vacuum_request = false;
+                            let local = if declared && (vacuum || matches!(name.as_str(), "schedule" | "set_lamp" | "delayed_action")) {
+                                let mut turn = dialog.user_turn_snapshot();
+                                for _ in 0..32 {
+                                    if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
+                                        || turn.since_last_user_chunk >= Duration::from_millis(750)) { break; }
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    turn = dialog.user_turn_snapshot();
+                                }
+                                if vacuum && (turn.text.trim().is_empty() || (!turn.user_finalized && !turn.turn_complete
+                                    && turn.since_last_user_chunk < Duration::from_millis(750))) {
+                                    missing_vacuum_request = true;
+                                    false
+                                } else if (turn_id != 0 && turn.turn_id != turn_id) || tools.speaker_handles(&turn.text) {
+                                    true
+                                } else if matches!(name.as_str(), "schedule" | "delayed_action") {
+                                    let key = serde_json::from_str::<Value>(&arguments).unwrap_or_default().to_string();
+                                    !dialog.claim_cloud_schedule(key)
+                                } else {
+                                    dialog.note_tool_call();
+                                    false
+                                }
+                            } else { false };
+                            let result = if missing_vacuum_request {
+                                "Не удалось расслышать команду целиком. Уборка не запущена. Уточни, где убрать.".to_owned()
+                            } else if local {
+                                "Команду обрабатывает колонка. Не повторяй действие и не озвучивай подтверждение.".to_string()
+                            } else if declared {
                                 match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
                                     Ok(result) => result,
                                     Err(_) => {
@@ -1351,6 +1421,36 @@ mod tests {
         assert_eq!(config["instructions"], "Jarvis");
     }
 
+    #[tokio::test]
+    async fn gemini_onset_after_turn_complete_discards_buffered_reply_without_muting_next_turn() {
+        let voice = Voice {
+            id: "gemini".into(),
+            dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), "gemini", "test")),
+            rt: tokio::runtime::Handle::current(),
+            pending: Mutex::default(),
+            output: Mutex::default(),
+            audio: Mutex::default(),
+            ready: Mutex::default(),
+            commands: tokio::sync::mpsc::channel(1).0,
+            cancelled: AtomicBool::new(false),
+            close: tokio::sync::Notify::new(),
+            interrupted: AtomicBool::new(false),
+            last_failure: Mutex::default(),
+        };
+        voice.dialog.on_user("Вопрос");
+        voice.dialog.on_bot("Ответ");
+        voice.speech_onset();
+        assert!(!voice.interrupted());
+        voice.dialog.provider_turn_complete();
+        voice.speech_onset();
+        assert!(voice.interrupted());
+        assert!(!voice.interrupted());
+        voice.dialog.on_user("А дальше?");
+        assert!(!voice.dialog.muted());
+        voice.speech_onset();
+        assert!(!voice.interrupted());
+    }
+
     #[test]
     fn speech_started_does_not_mute_initial_turn_before_model_speaks() {
         let ev = json!({"type": "input_audio_buffer.speech_started"});
@@ -1504,6 +1604,13 @@ impl Session for Voice {
     }
     fn dialog(&self) -> &Dialog {
         &self.dialog
+    }
+    fn speech_onset(&self) {
+        // Once turnComplete has arrived, Gemini no longer has a running
+        // response to interrupt, but the speaker can still be draining it.
+        if self.id == "gemini" && self.dialog.is_turn_complete() {
+            self.interrupted.store(true, Ordering::SeqCst);
+        }
     }
     fn interrupted(&self) -> bool {
         self.interrupted.swap(false, Ordering::SeqCst)

@@ -107,7 +107,9 @@ pub(super) fn idle(app: &App) -> bool {
 }
 
 async fn install_batch(app: &App, requests: &mut [InstallRequest], automatic: bool) -> Batch {
-    let can_apply = || !automatic || (idle(app) && app.store.with(|s| s.update_check && s.update_auto && (3..6).contains(&s.now().hour())));
+    let can_apply = || !automatic || (idle(app) && app.store.with(|s| {
+        s.update_check && (s.auto_official_plugins() || s.auto_community_plugins()) && (3..6).contains(&s.now().hour())
+    }));
     let mut batch = Batch::default();
     for request in requests {
         if !can_apply() {
@@ -134,10 +136,14 @@ async fn install_batch(app: &App, requests: &mut [InstallRequest], automatic: bo
     batch
 }
 
-fn automatic_requests(installed: &[Value], catalog: &[Value]) -> Vec<InstallRequest> {
+/// Какие плагины обновить ночью: официальные и плагины сообщества — каждые по своей галочке.
+fn automatic_requests(installed: &[Value], catalog: &[Value], official: bool, community: bool) -> Vec<InstallRequest> {
     installed.iter().filter_map(|plugin| {
         let id = plugin["id"].as_str()?;
         let is_official = plugin["official"] == true;
+        if (is_official && !official) || (!is_official && !community) {
+            return None;
+        }
         let repo = if is_official {
             crate::DEFAULT_REPO
         } else {
@@ -161,13 +167,14 @@ fn automatic_requests(installed: &[Value], catalog: &[Value]) -> Vec<InstallRequ
 
 pub(super) async fn automatic(app: &App) -> bool {
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return false; };
+    let (official, community) = app.store.with(|s| (s.auto_official_plugins(), s.auto_community_plugins()));
     let installed = app.plugins.list();
-    let (catalog, error) = if installed.iter().any(|p| p["official"] == true) {
+    let (catalog, error) = if official && installed.iter().any(|p| p["official"] == true) {
         app.plugins.official_catalog(false).await
     } else {
         (Vec::new(), String::new())
     };
-    let mut requests = automatic_requests(&installed, &catalog);
+    let mut requests = automatic_requests(&installed, &catalog, official, community);
     let batch = install_batch(app, &mut requests, true).await;
     for failure in &batch.errors {
         log::warn!("плагины: автообновление {}: {}", failure["id"], failure["error"]);
@@ -252,11 +259,30 @@ pub async fn settings(State(app): State<App>, Path(id): Path<String>, body: Byte
     }
 }
 
+/// Своя иконка плагина. Отдаётся как картинка в песочнице: даже открытая напрямую, она ничего не исполнит.
+pub async fn icon(State(app): State<App>, Path(id): Path<String>) -> Response {
+    use axum::{http::header, response::IntoResponse};
+    match app.plugins.icon_svg(&id) {
+        Some(svg) => (
+            [
+                (header::CONTENT_TYPE, "image/svg+xml"),
+                (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "private, max-age=300"),
+            ],
+            svg,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.uninstall(&id).await {
         Ok(()) => {
             if id == "training" { app.engine.set_background_training(None); }
+            if id == "vpn" { app.proxy.refresh(&app.plugins).await; }
             app.updater.invalidate();
             ok()
         },
@@ -302,9 +328,15 @@ mod tests {
             json!({"id":"weather","version":"1.0.0"}),
             json!({"id":"new-plugin","version":"1.0.0"}),
         ];
-        let requests = automatic_requests(&installed, &catalog);
+        let requests = automatic_requests(&installed, &catalog, true, true);
         let updates: Vec<_> = requests.iter().map(|request| (request.id.as_str(), request.expected_version.as_str())).collect();
         assert_eq!(updates, [("chatgpt", "0.2.5"), ("tracked", "")]);
+        // каждая галочка — только свои плагины
+        let only = |official, community| automatic_requests(&installed, &catalog, official, community)
+            .into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(only(true, false), ["chatgpt"]);
+        assert_eq!(only(false, true), ["tracked"]);
+        assert!(only(false, false).is_empty());
     }
 
     #[test]
@@ -317,7 +349,7 @@ mod tests {
             json!({"id":"yandexhome","version":"0.2.3"}),
             json!({"id":"weather","version":"1.0.1"}),
         ];
-        let requests = automatic_requests(&installed, &catalog);
+        let requests = automatic_requests(&installed, &catalog, true, true);
         let mapped: Vec<_> = requests
             .iter()
             .map(|r| (r.id.as_str(), r.repo.as_str(), r.expected_version.as_str()))

@@ -20,7 +20,7 @@ re!(COLOR, format!(
 re!(LEAD_RE, LEAD);
 // Короткая команда завершения разговора. Просьба остановить музыку распознаётся отдельно.
 re!(STOP, concat!(
-    r"^(?:(?:джарвис|алиса|эй|ну|так|все|спасибо|пожалуйста)\s+)*(?:стоп|stop|хватит|замолчи|заткнись|остановись|отбой|тихо|умолкни|прекрати|достаточно|",
+    r"^(?:(?:джарвис|jarvis|сервис|service|алиса|эй|ну|так|все|спасибо|пожалуйста)\s+)*(?:(?:стоп|stop)(?:\s+(?:стоп|stop))*(?:\s+(?:говорить|разговор|уже|блин|бля))?|выключи меня|завали ебало|перестань говорить|хватит говорить|хватит|замолчи|заткнись|остановись|отбой|тихо|умолкни|прекрати|достаточно|",
     r"(?:закрой|закончи|заверши|выключи)\s+(?:чат|разговор|диалог)|на этом все|можешь идти|свободен)(?:\s+(?:джарвис|алиса|уже|все|пожалуйста|спасибо))*$"
 ));
 re!(FAREWELL, concat!(
@@ -41,7 +41,7 @@ re!(HOME_VERBS, format!(
 // «таймер на минуту», «будильник на семь» — без глагола тоже просьба к Алисе
 re!(ALICE_VERBS, r"^(?:включи|выключи|поставь|заведи|запусти|отмени|убери|удали|останови|сделай|прибавь|убавь|продолжи|напомни|разбуди|засеки|сколько осталось|какие|что (?:сейчас )?играет|громче|потише|тише|пауза|дальше|следующ|таймер|будильник)");
 re!(ALICE_THINGS, r"(таймер|будильник|напомни|напоминани|разбуди|засеки|музык|песн|трек|плейлист|радио|подкаст|сказк|звуки|громкост|громче|потише|тише|на паузу|пауза|играет|блютуз|bluetooth)");
-re!(MUSIC_PLAY, r"^(?:включи|поставь|заведи|запусти)(?:\s|$)");
+re!(MUSIC_PLAY, r"^(?:включи|поставь|заведи|запусти|проиграй)(?:\s|$)");
 re!(MUSIC_WORDS, r"(музык|песн|трек|плейлист|радио|подкаст|альбом)");
 re!(NOT_MUSIC, r"(таймер|будильник|напомни|напоминани|разбуди|засеки|громкост|громче|потише|тише|пауз|блютуз|bluetooth)");
 re!(YOUTUBE, r"(?:^|\s)(?:ютуб(?:е|а)?|ютьюб(?:е|а)?|youtube|youtu be)(?:\s|$)");
@@ -62,7 +62,7 @@ re!(STATION_LAMPA_STRIP_PRE, r"^(?:(?:найди|включи|поставь|п�
 re!(STATION_LAMPA_STRIP_SUF, r"(?:\s+(?:(?:на|в|во|через)\s+)?ламп[аеу]?)?(?:\s+пожалуйста)?$");
 re!(STATION_SEEK_RE, r"^(?:перемотай|промотай|мотни)(?:\s|$)");
 re!(ALICE_SCHEDULE, r"^(?:(?:разбуди|напомни|засеки)(?:\s|$)|(?:(?:поставь|заведи|запусти|включи|установи|создай)\s+)?(?:будильник|таймер|напоминание)(?:\s|$))");
-re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток)$");
+re!(DURATION_WORD, r"^(?:(?:секунд|минут|час|день|дня|дней|недел|месяц|полминут|полчас)[а-я]*|сутки|суток|мин|сек|ч)$");
 
 pub const ALICE_TIME_QUESTION: &str = "Повтори команду целиком и укажи, когда или через сколько.";
 pub const YOUTUBE_QUESTION: &str = "Что включить на YouTube? Назови трек или исполнителя.";
@@ -473,6 +473,10 @@ pub enum AliceSchedule {
 pub fn unfinished(text: &str) -> bool {
     let bare = strip_lead(&norm_text(text));
     let Some(last) = bare.split_whitespace().next_back() else { return false };
+    // «выключи свет через 30» — ещё не сказано, минут или секунд.
+    if matches!(bare.split_whitespace().rev().nth(1), Some("через" | "спустя")) && last.parse::<u32>().is_ok() {
+        return true;
+    }
     matches!(
         last,
         "на" | "в" | "во" | "с" | "со" | "к" | "ко" | "по" | "из" | "от" | "до" | "за" | "для" | "про" | "через"
@@ -501,6 +505,9 @@ fn classify_schedule(bare: &str) -> AliceSchedule {
         return AliceSchedule::Pending;
     }
     let timer = bare.split_whitespace().take(2).any(|word| word == "таймер");
+    if timer && bare.split_whitespace().any(|w| matches!(w, "паузу" | "паузе" | "паузы")) {
+        return AliceSchedule::Ready;
+    }
     let mut words = bare.split_whitespace();
     let relative = words.any(|word| matches!(word, "через" | "спустя") || (timer && word == "на"));
     if relative && !words.any(|word| DURATION_WORD.is_match(word)) {
@@ -677,27 +684,6 @@ pub fn alice_skill_for_opts(text: &str, yandex_music: bool, allow_schedule: bool
     alice_skill(text).filter(|b| yandex_music || !alice_music_request(b))
 }
 
-re!(PROFILE_VERB, r"^(?:переключ(?:и|ись|ить)|смен(?:и|ить)|включ(?:и|ить)|постав(?:ь|ить)|выбер(?:и|ать)|активируй)\s+(.+)$");
-re!(PROFILE_NOUN, r"(?:^|\s)(?:профил[ьяюе]?|ассистент[ауе]?)(?:\s|$)");
-re!(PROFILE_FILLER, r"^(?:профил[ьяюе]?|ассистент[ауе]?|пожалуйста|режим[ае]?|на|в|для)$");
-
-/// Быстрая команда переключения профиля ассистента («включи детский профиль», «переключи профиль на братишку»).
-pub fn profile_switch_target(text: &str) -> Option<String> {
-    let bare = strip_lead(&norm_text(text));
-    if !PROFILE_NOUN.is_match(&bare) {
-        return None;
-    }
-    let caps = PROFILE_VERB.captures(&bare)?;
-    let target = caps
-        .get(1)?
-        .as_str()
-        .split_whitespace()
-        .filter(|w| !PROFILE_FILLER.is_match(w))
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!target.is_empty()).then_some(target)
-}
-
 /// Короткая команда умного дома без обращения к каталогу устройств — её можно отдать Алисе целиком.
 pub fn home_command_local(text: &str) -> Option<String> {
     if station_intent(text) || youtube_request(text) || clarification(text).is_some() {
@@ -811,11 +797,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timer_pause_needs_no_duration() {
+        assert_eq!(clarification("поставь таймер на паузу"), None);
+        assert_eq!(alice_schedule("таймер на паузу"), AliceSchedule::Ready);
+    }
+
+    #[test]
     fn stops_and_alice() {
         assert!(is_stop("Джарвис, стоп!"));
+        assert!(is_stop("Сервис, стоп, стоп!"));
         assert!(is_stop_all("стоп"));
         assert!(is_stop("хватит") && !is_stop_all("хватит"));
         assert!(is_stop("закрой чат"));
+        assert!(is_stop("Выключи меня."));
+        assert!(!is_stop("Выключи меня из списка."));
         assert!(is_stop(&command_for_phrase("Jarvis, stop!", "Джарвис")));
         assert!(is_stop(&command_for_phrase("ГЛаДОС, заткнись уже", "ГЛаДОС")));
         assert!(is_stop("Джарвис, пожалуйста, замолчи"));
@@ -864,7 +859,7 @@ mod tests {
             assert!(home_command_local(text).is_none(), "{text}");
             assert!(alice_skill_for(text, true).is_none(), "{text}");
         }
-        for text in ["включи на ютубе трек Кукушка", "поставь Queen с YouTube", "включи на ютубе что-нибудь"] {
+        for text in ["включи на ютубе трек Кукушка", "поставь Queen с YouTube", "включи на ютубе что-нибудь", "проиграй частушки на ютубе"] {
             assert!(youtube_request(text), "{text}");
             assert!(clarification(text).is_none(), "{text}");
             assert!(home_command_local(text).is_none(), "{text}");
@@ -896,18 +891,6 @@ mod tests {
         assert!(!has_name("на улице сегодня жарко"));
         assert_eq!(command_after_lost_name("Сейчас отключи свет").as_deref(), Some("джарвис отключи свет"));
         assert_eq!(earcon(true).len(), 1120 + 1440 + 640 + 1600);
-    }
-
-    #[test]
-    fn parses_profile_switch_without_catching_smart_home() {
-        assert_eq!(profile_switch_target("Джарвис, включи детский профиль").as_deref(), Some("детский"));
-        assert_eq!(profile_switch_target("переключи профиль на взрослый").as_deref(), Some("взрослый"));
-        assert_eq!(profile_switch_target("переключи ассистента на братишку, пожалуйста").as_deref(), Some("братишку"));
-        assert_eq!(profile_switch_target("смени профиль на джарвис").as_deref(), Some("джарвис"));
-        assert!(profile_switch_target("включи свет").is_none());
-        assert!(profile_switch_target("включи детский свет").is_none());
-        assert!(profile_switch_target("включи ночной режим").is_none());
-        assert!(profile_switch_target("включи музыку").is_none());
     }
 
     #[test]
@@ -1139,4 +1122,47 @@ mod tests {
             assert!(!is_farewell(phrase), "unexpected farewell: {phrase}");
         }
     }
+}
+
+/// The bundled weather plugin matches word order literally. Preserve an
+/// explicit place, date or follow-up ("а там?") for the normal parser.
+pub fn home_weather(text: &str) -> Option<&'static str> {
+    let n = strip_lead(&norm_text(text));
+    let n = n.trim_start_matches("скажи ").trim_end_matches(" пожалуйста");
+    match n {
+        "погода" | "какая погода" | "какая сейчас погода" | "какая погода сейчас" |
+        "погода сейчас" | "сейчас какая погода" | "что сейчас с погодой" |
+        "какая погода на улице" | "какая сейчас погода на улице" | "погода на улице" |
+        "какая погода у нас" | "какая у нас погода" | "какая погода в моем городе" => Some("погода сейчас"),
+        "погода сегодня" | "какая сегодня погода" | "какая погода сегодня" => Some("погода сегодня"),
+        "погода завтра" | "какая завтра погода" | "какая погода завтра" | "какая завтра будет погода" => Some("погода завтра"),
+        "погода послезавтра" | "какая послезавтра погода" | "какая погода послезавтра" => Some("погода послезавтра"),
+        _ => None,
+    }
+}
+
+pub fn no_schedule_action(text: &str) -> bool {
+    let n = norm_text(text);
+    (n.contains("таймер") || n.contains("будильник") || n.contains("напомин"))
+        && ["не ставь", "не поставь", "не устанавливай", "не заводи", "не запускай",
+            "не отменяй", "не выключай", "не удаляй", "не трогай", "не нужно ставить",
+            "не надо ставить", "не надо отменять", "не создавай", "не включай"]
+            .iter().any(|phrase| format!(" {n} ").contains(&format!(" {phrase} ")))
+}
+
+pub fn wake_confusion(text: &str) -> bool {
+    let n = norm_text(text);
+    matches!(n.split_whitespace().next(), Some("жара" | "жарюсь" | "жарится" | "жарю"))
+        && !n.split_whitespace().any(|w| matches!(w, "джарвис" | "jarvis"))
+}
+
+#[test]
+fn context_does_not_change_home_or_timer_intent() {
+    assert_eq!(home_weather("Джарвис, какая сейчас погода?"), Some("погода сейчас"));
+    assert_eq!(home_weather("какая погода в Казани?"), None);
+    assert_eq!(home_weather("какая сегодня погода"), Some("погода сегодня"));
+    assert!(no_schedule_action("Джарвис, не ставь таймер на пять минут"));
+    assert!(!no_schedule_action("Отмени таймер на пять минут"));
+    assert!(wake_confusion("Жарюсь на солнце. Жара сегодня сильная."));
+    assert!(!wake_confusion("Джарвис, жара сегодня сильная?"));
 }

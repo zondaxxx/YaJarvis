@@ -10,7 +10,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -24,14 +27,51 @@ pub struct Remote {
     pub personal_search: bool,
     pub repeat: bool,
     pub cur: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
     pub pos: f64,
     pub status: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PlayingCover {
+    pub source: String,
+    pub track_id: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoicePauseToken {
+    pub provider: String,
+    pub track_id: String,
+    pub seq: u64,
+}
+
+fn track_cover(track: &Value) -> &str {
+    track.as_object().map_or("", |track| str_field(track, &[
+        "Art", "art", "cover", "Cover", "coverUrl", "cover_url", "coverUri",
+        "Thumb", "thumb", "thumbnail", "artwork", "image",
+    ]))
+}
+
+fn snapshot_cover(snapshot: &Value, id: &str) -> Option<String> {
+    if snapshot.get("playing").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let track = snapshot.get("track").or_else(|| snapshot.get("cur")).unwrap_or(&Value::Null);
+    let reported_id = track_id(track);
+    if !id.is_empty() && !reported_id.is_empty() && reported_id != id {
+        return None;
+    }
+    let artwork = track.as_object().map_or("", |track| str_field(track, &["Art", "art"]));
+    [artwork, track_cover(snapshot), track_cover(track)]
+        .into_iter().find(|url| !url.is_empty()).map(str::to_owned)
 }
 
 const LOCAL_RESUME_WINDOW: Duration = Duration::from_secs(300);
 const RECENT_HISTORY_FILE: &str = "music-history.json";
 const RECENT_HISTORY_MAX: usize = 60;
-const UNIFIED_HISTORY_MAX: usize = 30;
+const UNIFIED_HISTORY_MAX: usize = 50;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 struct RecentEntry {
@@ -49,8 +89,12 @@ struct RecentLedger {
 
 pub struct Music {
     state: Mutex<Remote>,
+    pub(crate) phone: crate::bluetooth::media::Phone,
+    start_lock: tokio::sync::Mutex<()>,
     paused_at: Mutex<Option<Instant>>,
     active_provider: Mutex<Option<String>>,
+    transport_seq: AtomicU64,
+    voice_pause: Mutex<Option<VoicePauseToken>>,
     data_dir: OnceLock<PathBuf>,
     provider_names: Mutex<HashMap<String, String>>,
     recent: Mutex<RecentLedger>,
@@ -59,6 +103,7 @@ pub struct Music {
     cancel: tokio::sync::watch::Sender<u64>,
     playing_tx: tokio::sync::watch::Sender<bool>,
     active_tx: tokio::sync::watch::Sender<bool>,
+    preferred: OnceLock<Box<dyn Fn() -> String + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -70,8 +115,12 @@ impl Default for Music {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            phone: Default::default(),
+            start_lock: tokio::sync::Mutex::new(()),
             paused_at: Mutex::default(),
             active_provider: Mutex::default(),
+            transport_seq: AtomicU64::new(0),
+            voice_pause: Mutex::default(),
             data_dir: OnceLock::new(),
             provider_names: Mutex::default(),
             recent: Mutex::default(),
@@ -80,8 +129,20 @@ impl Default for Music {
             cancel: tokio::sync::watch::channel(0).0,
             playing_tx: tokio::sync::watch::channel(false).0,
             active_tx: tokio::sync::watch::channel(false).0,
+            preferred: OnceLock::new(),
         }
     }
+}
+
+/// Источник без явного указания: сначала явно выбранный в настройках, иначе подключённый
+/// (Яндекс Музыка первой), и лишь затем любой.
+fn default_provider(providers: Vec<MusicProvider>, preferred: &str) -> MusicProvider {
+    let pick = |want: &dyn Fn(&MusicProvider) -> bool| providers.iter().find(|p| want(p)).cloned();
+    pick(&|p| !preferred.is_empty() && preferred != "alice" && p.id == preferred)
+        .or_else(|| pick(&|p| p.ready && p.id == "yandex-music"))
+        .or_else(|| pick(&|p| p.ready))
+        .or_else(|| pick(&|p| p.id == "yandex-music"))
+        .unwrap_or_else(|| providers[0].clone())
 }
 
 fn is_unsupported_op(err: &str) -> bool {
@@ -249,11 +310,62 @@ fn parse_music_response_state(out: &Value) -> Result<Option<Remote>, String> {
         .map_err(|e| format!("состояние музыки: {e}"))
 }
 
+fn voice_pause_ack(reply: &Value, track: &str) -> Option<Remote> {
+    let state = reply.get("state").filter(|v| v.is_object()).unwrap_or(reply);
+    if state["pcm_released"] == false || reply["pcm_released"] == false || reply["value"]["pcm_released"] == false {
+        return None;
+    }
+    let st: Remote = serde_json::from_value(state.clone()).ok()?;
+    let current = track_id(&st.cur);
+    (st.active && st.paused && !st.playing
+        && (track.is_empty() || current.is_empty() || current == track)).then_some(st)
+}
+
 fn provider_label(provider: &MusicProvider) -> String {
     if provider.id == "youtube" {
         "с YouTube".into()
     } else {
         format!("({})", provider.name)
+    }
+}
+
+fn provider_label_for_reply(provider: &MusicProvider, reply: &Value) -> String {
+    if provider.id == "youtube" {
+        return "с YouTube".into();
+    }
+    let acc = reply
+        .get("account_name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            reply.get("account").and_then(|a| {
+                a.as_str()
+                    .or_else(|| a.get("label").or_else(|| a.get("display_name")).and_then(Value::as_str))
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match acc {
+        Some(name) => format!("({}, {name})", provider.name),
+        None => format!("({})", provider.name),
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MusicPlayOpts<'a> {
+    pub source: Option<&'a str>,
+    pub account: Option<&'a str>,
+    pub speaker: Option<&'a crate::bio::SpeakerMatch>,
+}
+
+fn attach_target_args(args: &mut Value, opts: &MusicPlayOpts<'_>) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if let Some(account) = opts.account.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("account".into(), Value::String(account.to_string()));
+    }
+    if let Some(speaker) = opts.speaker {
+        obj.insert("speaker".into(), json!(speaker));
     }
 }
 
@@ -265,7 +377,9 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
             | "play_liked"
             | "play_playlist"
             | "play_album"
+            | "account_wave"
             | "enqueue"
+            | "queue_play"
             | "propose"
             | "related"
             | "resume_saved"
@@ -274,6 +388,8 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
     );
     let timeout = if long {
         70
+    } else if op == "suggest" {
+        5
     } else if matches!(
         op,
         "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like" | "dislike"
@@ -321,6 +437,11 @@ impl Music {
         });
     }
 
+    /// Основной источник из настроек: id плагина или пусто (выбрать сам).
+    pub fn set_preferred_source(&self, f: Box<dyn Fn() -> String + Send + Sync>) {
+        let _ = self.preferred.set(f);
+    }
+
     pub fn active_provider_id(&self) -> Option<String> {
         self.active_provider.lock().unwrap().clone()
     }
@@ -330,10 +451,171 @@ impl Music {
     }
 
     pub fn playing(&self) -> bool {
+        self.local_playing() || self.phone.playing()
+    }
+
+    /// Играет музыка плагина, то есть звук самого Джарвиса.
+    pub(crate) fn plugin_playing(&self) -> bool {
+        self.state.lock().unwrap().playing
+    }
+
+    pub(crate) fn alice_playing(&self) -> bool {
+        self.alice.lock().unwrap().playing()
+    }
+
+    pub(crate) fn local_playing(&self) -> bool {
         self.state.lock().unwrap().playing || self.alice.lock().unwrap().playing()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn playback_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.playing_tx.subscribe()
+    }
+
+    pub(crate) fn playing_title(&self) -> String {
+        let state = self.state.lock().unwrap();
+        if state.playing {
+            return track_title(&state.cur);
+        }
+        let alice = self.alice.lock().unwrap();
+        if alice.playing() {
+            alice.title().to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn cancel_voice_resume(&self) {
+        self.bump_transport_seq();
+    }
+
+    fn bump_transport_seq(&self) -> u64 {
+        *self.voice_pause.lock().unwrap() = None;
+        self.transport_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Поставить активный музыкальный плагин на паузу для голосового ответа и вернуть токен автовозобновления.
+    pub async fn pause_for_voice(&self, host: &Host) -> Option<VoicePauseToken> {
+        let seq = self.transport_seq.load(Ordering::Acquire);
+        let provider_id = self.active_provider_id()?;
+        let target = host.music_provider(&provider_id)?;
+        // Independent processes may hold the PCM device. In-process streams use
+        // the normal mixer and ducking, so never pause them for a conversation.
+        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_)) {
+            return None;
+        }
+        let track = {
+            let st = self.state.lock().unwrap();
+            if !st.playing { return None; }
+            track_id(&st.cur)
+        };
+        if self.transport_seq.load(Ordering::Acquire) != seq { return None; }
+        // Do not infer pause from a successful RPC alone. Older providers
+        // report paused in state, newer ones can also signal actual PCM release.
+        let request = |op: &'static str| target.runtime.request(
+            "music", json!({"op": op, "args": Value::Null}), Duration::from_secs(3),
+        );
+        let acknowledged = async {
+            let mut reply = request("pause").await.ok()?;
+            loop {
+                if self.transport_seq.load(Ordering::Acquire) != seq
+                    || self.active_provider_id().as_deref() != Some(provider_id.as_str())
+                    || reply["error"].as_str().is_some_and(|s| !s.is_empty()) {
+                    return None;
+                }
+                if let Some(st) = voice_pause_ack(&reply, &track) { return Some(st); }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                reply = request("state").await.ok()?;
+            }
+        };
+        let Ok(Some(st)) = tokio::time::timeout(Duration::from_millis(1400), acknowledged).await else {
+            log::debug!("музыка: плагин не подтвердил паузу для ответа");
+            return None;
+        };
+        if self.transport_seq.load(Ordering::Acquire) != seq { return None; }
+        self.set_remote(st);
+        let mut pause = self.voice_pause.lock().unwrap();
+        if self.transport_seq.load(Ordering::Acquire) != seq {
+            return None;
+        }
+        let token = VoicePauseToken { provider: provider_id, track_id: track, seq };
+        *pause = Some(token.clone());
+        Some(token)
+    }
+
+    /// Возобновить музыку только по валидному токену голосовой паузы (если пользователь сам не менял состояние).
+    pub async fn resume_if_voice_paused(&self, host: &Host, token: &VoicePauseToken) -> bool {
+        if self.phone.playing() { return false; }
+        let valid = {
+            let mut vp = self.voice_pause.lock().unwrap();
+            if vp.as_ref() == Some(token) && self.transport_seq.load(Ordering::Acquire) == token.seq {
+                vp.take();
+                true
+            } else {
+                false
+            }
+        };
+        if !valid {
+            return false;
+        }
+        let can_resume = {
+            let active_id = self.active_provider_id();
+            let st = self.state.lock().unwrap();
+            active_id.as_deref() == Some(token.provider.as_str())
+                && st.active
+                && st.paused
+                && !st.playing
+                && (token.track_id.is_empty() || track_id(&st.cur).is_empty() || track_id(&st.cur) == token.track_id)
+        };
+        if !can_resume {
+            return false;
+        }
+        let Some(target) = host.music_provider(&token.provider) else {
+            return false;
+        };
+        if self.transport_seq.compare_exchange(token.seq, token.seq.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        self.call_resolved_inner(host, target, "resume", Value::Null, false, false).await.is_ok()
+    }
+
+    pub(crate) fn playing_cover(&self) -> Option<PlayingCover> {
+        let state = self.state();
+        if state.playing {
+            let source = self.active_provider_id().unwrap_or_default();
+            let track_id = track_id(&state.cur);
+            let mut url = track_cover(&state.cur).to_owned();
+            if url.is_empty() {
+                url = state.cover.unwrap_or_default();
+            }
+            if url.is_empty() && source == "youtube" && track_id.len() == 11
+                && track_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                url = format!("https://i.ytimg.com/vi/{track_id}/mqdefault.jpg");
+            }
+            return Some(PlayingCover { source, track_id, url });
+        }
+        let alice = self.alice.lock().unwrap();
+        alice.playing().then(|| PlayingCover {
+            source: "alice".into(),
+            track_id: String::new(),
+            url: alice.cover(),
+        })
+    }
+
+    pub(crate) async fn player_cover(host: &Host, playing: &PlayingCover) -> Option<String> {
+        let provider = host.music_provider(&playing.source)?;
+        let response = provider.runtime.request(
+            "music", json!({"op":"snapshot","args":null}), Duration::from_secs(3),
+        ).await.ok()?;
+        snapshot_cover(response.get("value").unwrap_or(&response), &playing.track_id)
+    }
+
     pub fn paused_recently(&self) -> bool {
+        self.phone.paused_recently() || self.local_paused_recently()
+    }
+
+    fn local_paused_recently(&self) -> bool {
         let local_recent = self.state.lock().unwrap().paused
             && self
                 .paused_at
@@ -393,14 +675,83 @@ impl Music {
         {
             return Ok(active.clone());
         }
-        if let Some(yandex) = providers.iter().find(|p| p.id == "yandex-music") {
-            return Ok(yandex.clone());
+        let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
+        Ok(default_provider(providers, &preferred))
+    }
+
+    /// Play при пустом плеере. Обычный play с текстом остаётся совместимым со
+    /// старыми плагинами, новые могут выбрать собственную подборку по autoplay.
+    pub async fn start_default(&self, host: &Host) -> Result<(), String> {
+        let _guard = self.start_lock.try_lock().map_err(|_| "Музыка уже запускается")?;
+        crate::multiroom::house::local_start("start", false).await?;
+        // Между отрисовкой кнопки и нажатием состояние могло измениться.
+        if self.local_playing() {
+            return Ok(());
         }
-        Ok(providers.into_iter().next().unwrap())
+        if self.state().paused || self.use_alice() {
+            return self.transport_with_source(host, None, "resume", Value::Null).await;
+        }
+        let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
+        if preferred == "alice" {
+            tokio::task::spawn_blocking(|| crate::alice::text("включи музыку", true))
+                .await
+                .map_err(|e| format!("Алиса недоступна: {e}"))??;
+            return Ok(());
+        }
+        let mut providers = host.music_providers();
+        providers.sort_by_key(|provider| {
+            if !preferred.is_empty() && provider.id == preferred {
+                0
+            } else {
+                match provider.id.as_str() {
+                    "yandex-music" => 1,
+                    "youtube" => 2,
+                    _ => 3,
+                }
+            }
+        });
+        let cancel = self.cancel.subscribe();
+        let mut first_error = None;
+        for provider in providers {
+            let query = match provider.id.as_str() {
+                "yandex-music" => "Моя волна",
+                "youtube" => "Популярные музыкальные хиты",
+                _ => "Музыка",
+            };
+            let args = json!({"query":query,"autoplay":true});
+            match self.call_resolved(host, provider, "play", args, true).await {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    // Stop отменяет весь запуск, в том числе переход к другому сервису.
+                    if cancel.has_changed().unwrap_or(true) || self.state().active || self.playing() {
+                        return Err(error);
+                    }
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| "Откройте настройки и включите музыкальный плагин в разделе «Плагины».".into()))
     }
 
     pub async fn transport(&self, host: &Host, op: &str, args: Value) -> Result<(), String> {
+        if let Some(result) = self.phone_command(op).await {
+            return result.map(|_| ());
+        }
         self.transport_with_source(host, None, op, args).await
+    }
+
+    pub(crate) async fn phone_command(&self, op: &str) -> Option<Result<&'static str, String>> {
+        if self.phone.selected() {
+            match op {
+                "status" => return Some(Ok(if self.phone.playing() { "Играет по Bluetooth." } else { "Bluetooth на паузе." })),
+                "like" | "dislike" | "repeat" | "seek" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
+                _ => {}
+            }
+        }
+        let busy = self.local_playing() || self.local_paused_recently() || self.state.lock().unwrap().paused;
+        let result = self.phone.control(op, busy).await?;
+        if result.is_ok() { self.cancel_voice_resume(); }
+        Some(result)
     }
 
     pub async fn transport_with_source(
@@ -414,18 +765,37 @@ impl Music {
             && self.use_alice()
             && matches!(op, "pause" | "resume" | "next" | "prev" | "stop" | "seek" | "related" | "like" | "dislike")
         {
+            if matches!(op, "resume" | "next" | "prev" | "related") {
+                self.phone.yield_to_local().await?;
+            }
+            if !matches!(op, "like" | "dislike") {
+                self.bump_transport_seq();
+            }
+            crate::led::transport_event(op);
             self.alice_control(op, &args).await?;
             tokio::time::sleep(Duration::from_millis(300)).await;
             return Ok(());
         }
-        let target = self.resolve_provider(host, source)?;
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose" | "resume_saved" | "queue_play"
         );
+        let preferred_source = if source.is_none() && switch_active {
+            self.preferred.get().map(|f| f()).filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let target = self.resolve_provider(host, source.or(preferred_source.as_deref()))?;
         match self.call_resolved(host, target.clone(), op, args, switch_active).await {
             Err(ref err) if op == "dislike" && is_unsupported_op(err) => {
                 self.call_resolved(host, target, "like", json!({"liked": false}), false)
+                    .await
+                    .map(|_| ())
+            }
+            Err(ref err) if op == "related" && is_unsupported_op(err) => {
+                self.call_resolved(host, target.clone(), "radio", json!({"on": true}), false)
+                    .await?;
+                self.call_resolved(host, target, "next", Value::Null, false)
                     .await
                     .map(|_| ())
             }
@@ -435,6 +805,22 @@ impl Music {
 
     /// Ставит на паузу активный провайдер и музыку Алисы, сохраняя активный трек для продолжения.
     pub async fn pause_all(&self, host: &Host) {
+        if self.phone.playing() {
+            let _ = self.phone.control("pause", false).await;
+        }
+        self.pause_local(host).await;
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) async fn pause_for_phone(&self, host: &Host) {
+        if self.phone.playing() && self.local_playing() {
+            log::info!("Bluetooth: телефон начал воспроизведение, ставлю музыку колонки на паузу");
+            self.pause_local(host).await;
+        }
+    }
+
+    async fn pause_local(&self, host: &Host) {
+        self.bump_transport_seq();
         let pause_alice = self.alice.lock().unwrap().playing();
         let active_target = self.active_provider_id().and_then(|id| host.music_provider(&id));
         self.cancel.send_modify(|n| *n = n.wrapping_add(1));
@@ -457,6 +843,10 @@ impl Music {
     }
 
     pub async fn stop_all(&self, host: &Host) {
+        if self.phone.playing() {
+            let _ = self.phone.control("pause", false).await;
+        }
+        self.bump_transport_seq();
         let stop_alice = self.alice.lock().unwrap().active();
         let providers = host.music_providers();
         self.cancel.send_modify(|n| *n = n.wrapping_add(1));
@@ -500,6 +890,7 @@ impl Music {
     }
 
     pub async fn pause_button(&self, host: &Host) {
+        if self.phone.selected() { return; }
         let next = {
             let youtube = self.state.lock().unwrap();
             let alice = self.alice.lock().unwrap();
@@ -641,6 +1032,18 @@ impl Music {
                         *active = None;
                     }
                     drop(active);
+                    {
+                        let mut vp = self.voice_pause.lock().unwrap();
+                        if let Some(tok) = vp.as_ref()
+                            && (tok.provider != provider_id
+                                || (!st.active && !st.playing)
+                                || st.playing
+                                || (!tok.track_id.is_empty() && !track_id(&st.cur).is_empty() && track_id(&st.cur) != tok.track_id))
+                        {
+                            *vp = None;
+                            self.transport_seq.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
                     if st.playing {
                         self.record_recent(provider_id, None, &st.cur);
                     }
@@ -652,6 +1055,7 @@ impl Music {
                 if active.as_deref().is_none_or(|id| id == provider_id) {
                     *active = None;
                     drop(active);
+                    self.bump_transport_seq();
                     self.cancel.send_modify(|n| *n = n.wrapping_add(1));
                     self.set_remote(Remote::default());
                 }
@@ -672,24 +1076,16 @@ impl Music {
         })?;
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose" | "resume_saved" | "queue_play"
         );
         self.call_resolved(host, target, op, args, switch_active).await
     }
 
     pub async fn call(&self, host: &Host, op: &str, args: Value) -> Result<Value, String> {
         let target = self.resolve_provider(host, None)?;
-        if op == "resume" {
-            // «Алиса, продолжи»: её плеер продолжит и свой трек — его старт в ближайшие секунды
-            // побочный, гасим его, а не нашу музыку (#63)
-            let mut button = self.button.lock().unwrap();
-            if button.at.is_none_or(|at| at.elapsed() >= Duration::from_millis(1000)) {
-                button.at = Some(Instant::now());
-            }
-        }
         let switch_active = matches!(
             op,
-            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "propose" | "resume_saved"
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose" | "resume_saved" | "queue_play"
         );
         self.call_resolved(host, target, op, args, switch_active).await
     }
@@ -702,6 +1098,47 @@ impl Music {
         args: Value,
         switch_active: bool,
     ) -> Result<Value, String> {
+        let mutates_transport = matches!(
+            op,
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "propose"
+                | "resume_saved" | "queue_play" | "pause" | "resume" | "stop" | "next" | "prev" | "related"
+        );
+        self.call_resolved_inner(host, target, op, args, switch_active, mutates_transport).await
+    }
+
+    async fn call_resolved_inner(
+        &self,
+        host: &Host,
+        target: MusicProvider,
+        op: &str,
+        args: Value,
+        switch_active: bool,
+        bump_seq: bool,
+    ) -> Result<Value, String> {
+        if bump_seq {
+            self.bump_transport_seq();
+        }
+        if op == "resume" {
+            // «Алиса, продолжи» / «играй» / кнопка: её плеер может продолжить и свой трек —
+            // его старт в ближайшие секунды побочный, гасим его, а не нашу музыку (#63)
+            let mut button = self.button.lock().unwrap();
+            if button.at.is_none_or(|at| at.elapsed() >= Duration::from_millis(1000)) {
+                button.at = Some(Instant::now());
+            }
+        }
+        let enqueue = op == "enqueue" || (switch_active && args["queue"] == true);
+        if enqueue && (self.alice.lock().unwrap().playing()
+            || (self.active_provider_id().is_some_and(|id| id != target.id)
+                && self.state.lock().unwrap().active))
+        {
+            return Err("Для добавления в очередь выберите сервис, который сейчас играет".into());
+        }
+        let switch_active = switch_active && !enqueue;
+        crate::multiroom::house::local_start(op, args["queue"] == true || op == "play" && !switch_active).await?;
+        if !enqueue && ((switch_active && op != "propose") || matches!(op, "resume" | "next" | "prev")
+            || (op == "related" && args["play"] == true)) {
+            self.phone.yield_to_local().await?;
+        }
         self.init_history(&host.data_dir, std::slice::from_ref(&target));
         if op == "stop" {
             self.cancel.send_modify(|n| *n = n.wrapping_add(1));
@@ -729,6 +1166,8 @@ impl Music {
                 self.set_remote(Remote::default());
             }
         }
+        let swipe = matches!(op, "next" | "prev" | "related" | "queue_play");
+        if swipe { crate::led::transport_event(op); }
         let mut cancel = self.cancel.subscribe();
         let (timeout, cancellable) = call_timeout_secs(op);
         let request = target.runtime.request(
@@ -768,7 +1207,17 @@ impl Music {
                     drop(active);
                     self.set_remote(Remote::default());
                 }
-            } else if matches!(
+            } else if matches!(op, "pause" | "resume")
+                && self.active_provider_id().as_deref() == Some(target.id.as_str())
+            {
+                // Плагин без состояния в ответе: иначе ядро считает, что музыка ещё играет,
+                // и подсветка с эквалайзером продолжают «играть» на паузе.
+                let mut st = self.state();
+                st.playing = op == "resume";
+                st.paused = op == "pause";
+                st.active = true;
+                self.set_remote(st);
+            } else if switch_active && matches!(
                 op,
                 "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "resume_saved"
             ) {
@@ -789,6 +1238,7 @@ impl Music {
         if let Some(err) = err {
             return Err(err);
         }
+        if !swipe { crate::led::transport_event(op); }
         let val = out.get("value").cloned().unwrap_or(Value::Null);
         let should_record = switch_active
             || matches!(op, "next" | "related" | "prev");
@@ -811,8 +1261,9 @@ impl Music {
     /// Если он играет — поступаем как после своего play: прежний источник останавливаем, Алису
     /// ставим на паузу и следим за плагином, чтобы работали карточка, «пауза» и приглушение.
     pub async fn adopt_from_command(&self, host: &Host, provider_id: &str, state: Option<Value>) {
-        self.init_history(&host.data_dir, &[]);
         let Some(target) = host.music_provider(provider_id) else { return };
+        self.bump_transport_seq();
+        self.init_history(&host.data_dir, &[]);
         let st = match state {
             Some(v) => serde_json::from_value::<Remote>(v).ok(),
             None => {
@@ -830,6 +1281,9 @@ impl Music {
             }
         };
         let Some(st) = st.filter(|st| st.active || st.playing) else { return };
+        if st.playing {
+            let _ = self.phone.yield_to_local().await;
+        }
         let prev = self.active_provider_id();
         if let Some(prev) = prev.filter(|p| p != provider_id)
             && let Some(old) = host.music_provider(&prev)
@@ -879,7 +1333,7 @@ impl Music {
     pub async fn snapshot(&self, host: &Host) -> Value {
         let providers = host.music_providers();
         self.init_history(&host.data_dir, &providers);
-        let sources: Vec<Value> = providers
+        let mut sources: Vec<Value> = providers
             .iter()
             .map(|p| json!({"id": p.id, "name": p.name}))
             .collect();
@@ -946,11 +1400,10 @@ impl Music {
                         ),
                     )
                     .await;
-                    let items = match res {
-                        Ok(Ok(out)) => extract_snapshot_history(&out),
-                        _ => Vec::new(),
-                    };
-                    (p.id.clone(), p.name.clone(), items)
+                    let out = res.ok().and_then(Result::ok).unwrap_or_default();
+                    let items = extract_snapshot_history(&out);
+                    let likes = snapshot_likes(out.get("value").unwrap_or(&out));
+                    ((p.id.clone(), p.name.clone(), items), likes)
                 }),
         );
 
@@ -965,7 +1418,14 @@ impl Music {
                 .unwrap_or_default();
             provider_histories.push((target.id.clone(), target.name.clone(), selected_items));
         }
-        provider_histories.extend(other_histories);
+        for entry in &mut sources {
+            if let Some((_, likes)) = other_histories.iter().find(|((id, _, _), _)| entry["id"] == id.as_str()) {
+                entry["likes"] = likes.clone();
+            } else {
+                entry["likes"] = snapshot_likes(&music);
+            }
+        }
+        provider_histories.extend(other_histories.into_iter().map(|(history, _)| history));
 
         let installed_ids: HashSet<&str> = providers.iter().map(|p| p.id.as_str()).collect();
         let ledger_entries: Vec<RecentEntry> = {
@@ -979,21 +1439,24 @@ impl Music {
         };
         let merged_history = merge_histories(&ledger_entries, &provider_histories, UNIFIED_HISTORY_MAX);
 
+        let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
         if let Some(obj) = music.as_object_mut() {
             obj.insert("history".into(), Value::Array(merged_history.clone()));
             obj.insert("sources".into(), Value::Array(sources.clone()));
+            obj.insert("preferred".into(), Value::String(preferred.clone()));
         }
         if self.use_alice() {
             let mut alice = self.alice.lock().unwrap().snapshot();
             alice["history"] = Value::Array(merged_history);
             alice["sources"] = Value::Array(sources);
+            alice["preferred"] = Value::String(preferred);
             return alice;
         }
         music
     }
 
     pub async fn play(&self, host: &Host, query: &str, queue: bool) -> String {
-        self.play_with_source(host, query, None, queue).await
+        self.play_with_options(host, query, MusicPlayOpts::default(), queue).await
     }
 
     pub async fn play_with_source(
@@ -1003,13 +1466,37 @@ impl Music {
         source: Option<&str>,
         queue: bool,
     ) -> String {
+        self.play_with_options(
+            host,
+            query,
+            MusicPlayOpts {
+                source,
+                ..Default::default()
+            },
+            queue,
+        )
+        .await
+    }
+
+    pub async fn play_with_options(
+        &self,
+        host: &Host,
+        query: &str,
+        opts: MusicPlayOpts<'_>,
+        queue: bool,
+    ) -> String {
         let providers = host.music_providers();
-        let inferred_source = if source.is_none() {
+        let inferred_source = if opts.source.is_none() {
             match_source_hint(&providers, query)
         } else {
             None
         };
-        let effective_source = source.or(inferred_source.as_deref());
+        let effective_source = opts.source.or(inferred_source.as_deref());
+        let effective_opts = MusicPlayOpts {
+            source: effective_source,
+            account: opts.account,
+            speaker: opts.speaker,
+        };
         let stripped = strip_source_phrases(query, &providers);
         let intent = if stripped.trim().is_empty() {
             parse_query_intent(query)
@@ -1019,11 +1506,11 @@ impl Music {
         if let Some(intent) = intent {
             return match intent {
                 PlayIntent::Liked { shuffle } => {
-                    self.play_liked_with_source(host, effective_source, shuffle, queue)
+                    self.play_liked_with_options(host, effective_opts, shuffle, queue)
                         .await
                 }
                 PlayIntent::Playlist { query, shuffle } => {
-                    self.play_playlist_with_source(host, effective_source, &query, shuffle, queue)
+                    self.play_playlist_with_options(host, effective_opts, &query, shuffle, queue)
                         .await
                 }
             };
@@ -1041,26 +1528,16 @@ impl Music {
         } else {
             "play"
         };
+        let mut args = json!({"query": query});
+        attach_target_args(&mut args, &effective_opts);
         let result = self
-            .call_resolved(
-                host,
-                provider.clone(),
-                op,
-                json!({"query": query}),
-                !queue,
-            )
+            .call_resolved(host, provider.clone(), op, args.clone(), !queue)
             .await;
         let result = match result {
             Err(ref err) if used_propose && provider.id != "youtube" && is_unsupported_op(err) => {
                 used_propose = false;
-                self.call_resolved(
-                    host,
-                    provider.clone(),
-                    "play",
-                    json!({"query": query}),
-                    true,
-                )
-                .await
+                self.call_resolved(host, provider.clone(), "play", args, true)
+                    .await
             }
             other => other,
         };
@@ -1069,13 +1546,20 @@ impl Music {
             Ok(Value::String(s)) if used_propose => format!(
                 "{s} Ролик ещё не включён. Дождись ответа человека и передай его в music_control."
             ),
-            Ok(v) => format!("Включил {}: {}.", provider_label(&provider), title(&v)),
+            Ok(v) => {
+                let label = provider_label_for_reply(&provider, &v);
+                if v["wave"] == true || query.to_lowercase().contains("моя волна") || query.to_lowercase().contains("мою волну") {
+                    format!("Включил Мою волну {label}: {}.", title(&v))
+                } else {
+                    format!("Включил {label}: {}.", title(&v))
+                }
+            }
             Err(e) => format!("Не получилось: {e}"),
         }
     }
 
     pub async fn play_liked(&self, host: &Host, shuffle: bool, queue: bool) -> String {
-        self.play_liked_with_source(host, None, shuffle, queue).await
+        self.play_liked_with_options(host, MusicPlayOpts::default(), shuffle, queue).await
     }
 
     pub async fn play_liked_with_source(
@@ -1085,11 +1569,31 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
-        let provider = match self.resolve_provider(host, source) {
+        self.play_liked_with_options(
+            host,
+            MusicPlayOpts {
+                source,
+                ..Default::default()
+            },
+            shuffle,
+            queue,
+        )
+        .await
+    }
+
+    pub async fn play_liked_with_options(
+        &self,
+        host: &Host,
+        opts: MusicPlayOpts<'_>,
+        shuffle: bool,
+        queue: bool,
+    ) -> String {
+        let provider = match self.resolve_provider(host, opts.source) {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
-        let args = json!({"shuffle": shuffle, "queue": queue});
+        let mut args = json!({"shuffle": shuffle, "queue": queue});
+        attach_target_args(&mut args, &opts);
         match self
             .call_resolved(host, provider.clone(), "play_liked", args, !queue)
             .await
@@ -1101,7 +1605,7 @@ impl Music {
                 } else {
                     format!(
                         "Включил понравившиеся {}: {}.",
-                        provider_label(&provider),
+                        provider_label_for_reply(&provider, &v),
                         title(track)
                     )
                 }
@@ -1117,7 +1621,7 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
-        self.play_playlist_with_source(host, None, query, shuffle, queue)
+        self.play_playlist_with_options(host, MusicPlayOpts::default(), query, shuffle, queue)
             .await
     }
 
@@ -1129,11 +1633,33 @@ impl Music {
         shuffle: bool,
         queue: bool,
     ) -> String {
-        let provider = match self.resolve_provider(host, source) {
+        self.play_playlist_with_options(
+            host,
+            MusicPlayOpts {
+                source,
+                ..Default::default()
+            },
+            query,
+            shuffle,
+            queue,
+        )
+        .await
+    }
+
+    pub async fn play_playlist_with_options(
+        &self,
+        host: &Host,
+        opts: MusicPlayOpts<'_>,
+        query: &str,
+        shuffle: bool,
+        queue: bool,
+    ) -> String {
+        let provider = match self.resolve_provider(host, opts.source) {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
-        let args = json!({"query": query, "shuffle": shuffle, "queue": queue});
+        let mut args = json!({"query": query, "shuffle": shuffle, "queue": queue});
+        attach_target_args(&mut args, &opts);
         match self
             .call_resolved(host, provider.clone(), "play_playlist", args, !queue)
             .await
@@ -1145,6 +1671,12 @@ impl Music {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
+                let acc = v
+                    .get("account_name")
+                    .or_else(|| v.get("account"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 if queue {
                     if pl.is_empty() {
                         format!("Добавил плейлист в очередь: {}.", title(track))
@@ -1154,9 +1686,11 @@ impl Music {
                 } else if pl.is_empty() {
                     format!(
                         "Включил плейлист {}: {}.",
-                        provider_label(&provider),
+                        provider_label_for_reply(&provider, &v),
                         title(track)
                     )
+                } else if let Some(name) = acc {
+                    format!("Включил плейлист «{pl}» ({name}): {}.", title(track))
                 } else {
                     format!("Включил плейлист «{pl}»: {}.", title(track))
                 }
@@ -1186,7 +1720,25 @@ impl Music {
     }
 
     pub async fn control(&self, host: &Host, text: &str) -> Option<String> {
+        if deferred_stop(text) {
+            return Some(DEFERRED_STOP_REPLY.into());
+        }
         let command = command(text);
+        let normalized = fastcmd::norm_text(text);
+        let phone_only = [" по блютуз", " по блютусу", " по блютузу", " по bluetooth", " на телефоне", " с телефона"]
+            .into_iter().find_map(|s| normalized.strip_suffix(s));
+        if let Some((op, _, _)) = phone_only.and_then(self::command) {
+            return Some(match self.phone_command(op).await {
+                Some(Ok(s)) => s.into(),
+                Some(Err(e)) => e,
+                None => "Нет активного плеера телефона по Bluetooth.".into(),
+            });
+        }
+        if let Some((op, _, _)) = &command
+            && match_source_hint(&host.music_providers(), text).is_none()
+            && let Some(result) = self.phone_command(op).await {
+            return Some(result.map(str::to_owned).unwrap_or_else(|e| e));
+        }
         if self.use_alice() && let Some((op, args, answer)) = &command {
             if *op == "status" { return Some(self.alice.lock().unwrap().description()); }
             return Some(match self.alice_control(op, args).await {
@@ -1262,6 +1814,7 @@ const PLAY_VERBS: &[&str] = &[
     "давай ",
     "найди ",
     "сыграй ",
+    "проиграй ",
     "воспроизведи ",
 ];
 
@@ -1554,6 +2107,29 @@ const STOP_WORDS: &[&str] = &[
     "отключить", "хватит", "off", "выключи все", "выключи это", "выруби это",
 ];
 
+/// Время разбирает delayed.rs. Что он не понял («после этой песни»), нельзя выполнять сразу.
+pub const DEFERRED_STOP_REPLY: &str = "Так по времени выключить не смогу. Скажите, через сколько минут или во сколько.";
+
+fn deferred_stop(text: &str) -> bool {
+    if !matches!(command(text), Some(("pause" | "stop", _, _))) {
+        return false;
+    }
+    let normalized = fastcmd::norm_text(text);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let time = |w: &str| {
+        w.starts_with(|c: char| c.is_ascii_digit())
+            || ["секунд", "минут", "полчаса", "полтора"].iter().any(|p| w.starts_with(p))
+            || matches!(w, "час" | "часа" | "часов" | "часик" | "часика")
+    };
+    let after = |prep: &[&str], then: &dyn Fn(&str) -> bool| {
+        words.iter().position(|w| prep.contains(w)).is_some_and(|i| words[i + 1..].iter().any(|w| then(w)))
+    };
+    // «минут через пять» — единица времени стоит перед предлогом, поэтому ищем по всей фразе.
+    (words.iter().any(|w| matches!(*w, "через" | "спустя")) && words.iter().any(|w| time(w)))
+        || after(&["в"], &|w| time(w) || matches!(w, "полночь" | "полдень" | "утра" | "вечера" | "ночи"))
+        || after(&["после"], &|w| ["песн", "трек", "серии", "серию", "видео", "ролик", "этой", "этого"].iter().any(|p| w.starts_with(p)))
+}
+
 pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     let lowered = text
         .to_lowercase()
@@ -1609,6 +2185,12 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     if matches!(t.as_str(), "продолжи" | "продолжить" | "продолжай" | "продолжайте")
         || starts(&[
             "продолжи музык",
+            "продолжить музык",
+            "продолжить трек",
+            "продолжить пес",
+            "продолжить воспроизвед",
+            "продолжить видео",
+            "продолжить ролик",
             "продолжай музык",
             "продолжи трек",
             "продолжай трек",
@@ -1648,7 +2230,10 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     match t.as_str() {
         "pause" | "пауза" => return simple("pause", "Пауза."),
         "resume" | "play" | "продолжить" => return simple("resume", "Продолжаю."),
-        "next" | "skip" => return Some(("related", json!({"expected":""}), "")),
+        "next" | "skip" => return Some(("next", Value::Null, "Переключаю трек.")),
+        "prev" | "previous" | "предыдущий" | "предыдущая" | "предыдущую" | "предыдущее"
+            | "предыдущий трек" | "предыдущую песню" | "предыдущее видео" | "предыдущий ролик" =>
+            return simple("prev", "Переключаю назад."),
         _ => {}
     }
     if starts(&[
@@ -1707,6 +2292,12 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         "дальше трек",
         "дальше песню",
         "дальше музыку",
+        "пропусти трек",
+        "пропусти песню",
+    ]) {
+        return Some(("next", Value::Null, "Переключаю трек."));
+    }
+    if starts(&[
         "включи похож",
         "поставь похож",
     ]) {
@@ -2267,7 +2858,7 @@ pub fn volume_loop(
 
 /// Музыка Алисы на время разговора с Джарвисом становится тише (громкостью её плеера
 /// Джарвис не управляет, поэтому убавляется Master, а голос Джарвиса идёт мимо него).
-pub fn alice_duck_loop(music: Arc<Music>, talking: impl Fn() -> bool + Send + 'static) {
+pub fn alice_duck_loop(music: Arc<Music>, talking: impl Fn() -> bool + Send + 'static, enabled: impl Fn() -> bool + Send + 'static) {
     tokio::spawn(async move {
         let mut hold = AliceDuck::default();
         loop {
@@ -2275,15 +2866,15 @@ pub fn alice_duck_loop(music: Arc<Music>, talking: impl Fn() -> bool + Send + 's
             let alice_playing = music.alice.lock().unwrap().playing();
             let own_music = music.state().playing;
             let ducked = crate::speakervol::is_ducked();
-            match hold.step(talking(), alice_playing, own_music, ducked, Instant::now()) {
+            match hold.step(enabled(), talking(), alice_playing, own_music, ducked, Instant::now()) {
                 Some(DuckAction::Duck) => {
                     if tokio::task::spawn_blocking(crate::speakervol::duck_begin).await.unwrap_or(false) {
                         log::info!("музыка Алисы: тише на время разговора");
                     }
                 }
                 Some(DuckAction::Restore) => {
-                    let _ = tokio::task::spawn_blocking(crate::speakervol::duck_end).await;
-                    log::info!("музыка Алисы: разговор закончен, громкость обратно");
+                    crate::speakervol::duck_release();
+                    log::info!("музыка Алисы: разговор закончен, плавно возвращаю громкость");
                 }
                 None => {}
             }
@@ -2309,9 +2900,15 @@ impl AliceDuck {
     /// Приглушаем только в начале разговора: музыку, которую Алиса включила по просьбе
     /// в этом же разговоре, не трогаем. Громкость возвращаем, когда разговор закончился
     /// (приглушить мог и плеер Джарвиса перед первой фразой — смотрим на `ducked`).
-    fn step(&mut self, talking: bool, alice_playing: bool, own_music: bool, ducked: bool, now: Instant) -> Option<DuckAction> {
+    /// `enabled` — настройка «Приглушать музыку Алисы»: выключена — не приглушаем,
+    /// а если уже приглушено (настройку выключили на лету) — сразу возвращаем.
+    fn step(&mut self, enabled: bool, talking: bool, alice_playing: bool, own_music: bool, ducked: bool, now: Instant) -> Option<DuckAction> {
         let started = talking && !self.talking;
         self.talking = talking;
+        if !enabled {
+            self.idle_since = None;
+            return ducked.then_some(DuckAction::Restore);
+        }
         if talking {
             self.idle_since = None;
             return (started && alice_playing && !own_music && !ducked).then_some(DuckAction::Duck);
@@ -2355,10 +2952,17 @@ pub fn played_music_title(tool_name: &str, result: &str) -> Option<String> {
             if let Some(rest) = result.strip_prefix("Включил Мою волну:") {
                 return Some(rest.trim().trim_end_matches('.').to_string());
             }
-            result
-                .strip_prefix("Включил плейлист «")
-                .and_then(|s| s.split_once("»:"))
-                .map(|(_, title)| title.trim().trim_end_matches('.').to_string())
+            if let Some(rest) = result.strip_prefix("Включил плейлист «") {
+                if let Some((_, title)) = rest.split_once("»:") {
+                    return Some(title.trim().trim_end_matches('.').to_string());
+                }
+                if let Some((_, after)) = rest.split_once("» (")
+                    && let Some((_, title)) = after.split_once("):")
+                {
+                    return Some(title.trim().trim_end_matches('.').to_string());
+                }
+            }
+            None
         }
         "music_control" => result
             .strip_prefix("Включил «")
@@ -2561,6 +3165,14 @@ fn merge_track_fields(dst: &mut Value, src: &Value, prefer_src: bool) -> bool {
     changed
 }
 
+fn snapshot_likes(snapshot: &Value) -> Value {
+    if snapshot["can_like"] != true { return Value::Null; }
+    let ids = snapshot["liked_ids"].as_array().into_iter().flatten().filter_map(|id| {
+        if id.is_number() { Some(id.to_string()) } else { id.as_str().map(str::to_owned) }
+    }).collect::<Vec<_>>();
+    json!({"ids":ids})
+}
+
 fn extract_snapshot_history(out: &Value) -> Vec<Value> {
     out.get("value")
         .and_then(|v| v.get("history"))
@@ -2693,6 +3305,39 @@ fn merge_histories(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delayed_stop_is_not_run_at_once() {
+        for phrase in [
+            "выключи музыку через 30 минут", "Джарвис, выключи музыку через час", "выключи музыку минут через пять",
+            "останови музыку через полчаса", "выключи музыку в 23:00", "выключи музыку в одиннадцать часов",
+            "пауза через 2 минуты", "выключи музыку после этой песни",
+        ] {
+            assert!(super::deferred_stop(phrase), "{phrase}");
+        }
+        for phrase in [
+            "выключи музыку", "стоп", "пауза", "выключи музыку в спальне", "выключи музыку через колонку",
+            "поставь на паузу", "выключи все", "выключи свет через 5 минут", "перемотай вперед на 30 секунд",
+        ] {
+            assert!(!super::deferred_stop(phrase), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn reads_cover_from_a_plugin_player_snapshot_and_ignores_stale_tracks() {
+        let player = serde_json::json!({
+            "playing": true,
+            "track": {"ID": 42, "Thumb": "https://cdn.example.net/fallback.jpg"},
+            "cover": "https://cdn.example.net/album.jpg",
+        });
+        assert_eq!(super::snapshot_cover(&player, "42").as_deref(), Some("https://cdn.example.net/album.jpg"));
+        assert_eq!(super::snapshot_cover(&player, "43"), None);
+        let paused = serde_json::json!({
+            "playing": false,
+            "track": {"ID": 42, "Art": "https://cdn.example.net/album.jpg"},
+        });
+        assert_eq!(super::snapshot_cover(&paused, "42"), None);
+    }
+
     use super::*;
 
     #[test]
@@ -2700,18 +3345,33 @@ mod tests {
         let t0 = Instant::now();
         let at = |ms| t0 + Duration::from_millis(ms);
         let mut h = AliceDuck::default();
-        assert_eq!(h.step(true, true, false, false, at(0)), Some(DuckAction::Duck));
-        assert_eq!(h.step(true, true, false, true, at(100)), None);
+        assert_eq!(h.step(true, true, true, false, false, at(0)), Some(DuckAction::Duck));
+        assert_eq!(h.step(true, true, true, false, true, at(100)), None);
         // короткий провал между репликами громкость не возвращает
-        assert_eq!(h.step(false, true, false, true, at(200)), None);
-        assert_eq!(h.step(true, true, false, true, at(700)), None);
-        assert_eq!(h.step(false, true, false, true, at(800)), None);
-        assert_eq!(h.step(false, true, false, true, at(1900)), Some(DuckAction::Restore));
-        assert_eq!(h.step(false, true, false, false, at(2000)), None);
+        assert_eq!(h.step(true, false, true, false, true, at(200)), None);
+        assert_eq!(h.step(true, true, true, false, true, at(700)), None);
+        assert_eq!(h.step(true, false, true, false, true, at(800)), None);
+        assert_eq!(h.step(true, false, true, false, true, at(1900)), Some(DuckAction::Restore));
+        assert_eq!(h.step(true, false, true, false, false, at(2000)), None);
         // «выключи музыку» в разговоре: громкость всё равно возвращается
-        assert_eq!(h.step(true, true, false, false, at(4000)), Some(DuckAction::Duck));
-        assert_eq!(h.step(false, false, false, true, at(4100)), None);
-        assert_eq!(h.step(false, false, false, true, at(5200)), Some(DuckAction::Restore));
+        assert_eq!(h.step(true, true, true, false, false, at(4000)), Some(DuckAction::Duck));
+        assert_eq!(h.step(true, false, false, false, true, at(4100)), None);
+        assert_eq!(h.step(true, false, false, false, true, at(5200)), Some(DuckAction::Restore));
+    }
+
+    #[test]
+    fn alice_duck_disabled_never_ducks_and_restores_at_once() {
+        let t0 = Instant::now();
+        let mut h = AliceDuck::default();
+        assert_eq!(h.step(false, true, true, false, false, t0), None);
+        assert_eq!(h.step(false, true, true, false, false, t0 + Duration::from_millis(100)), None);
+        assert_eq!(h.step(false, false, true, false, false, t0 + Duration::from_secs(3)), None);
+        // настройку выключили, пока музыка приглушена: громкость возвращается сразу
+        let mut h = AliceDuck::default();
+        assert_eq!(h.step(true, true, true, false, false, t0), Some(DuckAction::Duck));
+        assert_eq!(h.step(false, true, true, false, true, t0 + Duration::from_millis(100)), Some(DuckAction::Restore));
+        // включили обратно в том же разговоре: заново не приглушаем до следующего
+        assert_eq!(h.step(true, true, true, false, false, t0 + Duration::from_millis(200)), None);
     }
 
     #[test]
@@ -2719,26 +3379,26 @@ mod tests {
         let t0 = Instant::now();
         let mut h = AliceDuck::default();
         // плеер Джарвиса приглушил сам перед «Да?»: цикл второй раз не приглушает, но возвращает
-        assert_eq!(h.step(true, true, false, true, t0), None);
-        assert_eq!(h.step(false, true, false, true, t0 + Duration::from_millis(100)), None);
-        assert_eq!(h.step(false, true, false, true, t0 + Duration::from_millis(1200)), Some(DuckAction::Restore));
+        assert_eq!(h.step(true, true, true, false, true, t0), None);
+        assert_eq!(h.step(true, false, true, false, true, t0 + Duration::from_millis(100)), None);
+        assert_eq!(h.step(true, false, true, false, true, t0 + Duration::from_millis(1200)), Some(DuckAction::Restore));
     }
 
     #[test]
     fn alice_music_started_during_talk_is_left_alone() {
         let t0 = Instant::now();
         let mut h = AliceDuck::default();
-        assert_eq!(h.step(true, false, false, false, t0), None);
+        assert_eq!(h.step(true, true, false, false, false, t0), None);
         // «Джарвис, включи мою волну»: Алиса заиграла посреди разговора
-        assert_eq!(h.step(true, true, false, false, t0 + Duration::from_millis(500)), None);
-        assert_eq!(h.step(false, true, false, false, t0 + Duration::from_secs(3)), None);
+        assert_eq!(h.step(true, true, true, false, false, t0 + Duration::from_millis(500)), None);
+        assert_eq!(h.step(true, false, true, false, false, t0 + Duration::from_secs(3)), None);
         // играет музыка Джарвиса: её приглушает свой плеер, Master не трогаем
         let mut h = AliceDuck::default();
-        assert_eq!(h.step(true, true, true, false, t0), None);
+        assert_eq!(h.step(true, true, true, true, false, t0), None);
         // не удалось приглушить (другая колонка): возвращать нечего
         let mut h = AliceDuck::default();
-        assert_eq!(h.step(true, true, false, false, t0), Some(DuckAction::Duck));
-        assert_eq!(h.step(false, true, false, false, t0 + Duration::from_secs(3)), None);
+        assert_eq!(h.step(true, true, true, false, false, t0), Some(DuckAction::Duck));
+        assert_eq!(h.step(true, false, true, false, false, t0 + Duration::from_secs(3)), None);
     }
 
     #[test]
@@ -2791,7 +3451,8 @@ mod tests {
         assert_eq!(command("выключи повтор").unwrap().0, "repeat");
         assert_eq!(command("pause").unwrap().0, "pause");
         assert_eq!(command("resume").unwrap().0, "resume");
-        assert_eq!(command("next").unwrap().0, "related");
+        assert_eq!(command("next").unwrap().0, "next");
+        assert_eq!(command("включи похожее").unwrap().0, "related");
     }
 
     #[test]
@@ -2838,6 +3499,22 @@ mod tests {
         );
         assert_eq!(
             played_music_title("play_music", "Включил Мою волну (Яндекс Музыка): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил Мою волну (Яндекс Музыка, Аня): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил (Яндекс Музыка, Дима): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил понравившиеся (Яндекс Музыка, Аня): Лавина.").as_deref(),
+            Some("Лавина")
+        );
+        assert_eq!(
+            played_music_title("play_music", "Включил плейлист «Дорога» (Аня): Лавина.").as_deref(),
             Some("Лавина")
         );
         assert_eq!(
@@ -2898,6 +3575,10 @@ mod tests {
         );
         assert_eq!(
             parse_play_intent("Джарвис, включи мои лайки на ютубе"),
+            Some(PlayIntent::Liked { shuffle: false })
+        );
+        assert_eq!(
+            parse_play_intent("Джарвис, проиграй мои лайки на ютубе"),
             Some(PlayIntent::Liked { shuffle: false })
         );
         assert_eq!(
@@ -3072,6 +3753,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn empty_play_uses_wave_then_youtube_then_plugin_default_and_preserves_a_pause() {
+        let dir = std::env::temp_dir().join(format!("jarvis-start-{}", crate::settings::rand_hex(6)));
+        let mut installed = json!({});
+        for id in ["alpha", "youtube", "yandex-music"] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            installed[id] = json!({"enabled":true});
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({"id":id,"name":id,"version":"0.1.0","kind":"lua","category":"media",
+                    "main":"main.lua","provides":["music"]}).to_string(),
+            ).unwrap();
+            // Each provider can start once. A second attempt models e.g. an expired subscription.
+            std::fs::write(pdir.join("main.lua"), format!(r#"
+                local used = false
+                local s = {{}}
+                return {{ music = function(req)
+                    if req.op == "play" then
+                        if used or req.args.autoplay ~= true then return {{error = "Нет доступа"}} end
+                        used = true
+                        local title = "{id}" == "alpha" and "Моя подборка" or req.args.query
+                        s = {{active=true, playing=true, cur={{ID="{id}", Title=title}}}}
+                    elseif req.op == "pause" then s.playing = false; s.paused = true
+                    elseif req.op == "resume" then s.playing = true; s.paused = false
+                    elseif req.op == "stop" then s = {{active=false}} end
+                    return {{state=s}}
+                end }}
+            "#)).unwrap();
+        }
+        std::fs::write(dir.join("plugins.json"), installed.to_string()).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let music = Music::default();
+        assert!(music.start_default(&host).await.is_err());
+        host.load().await;
+        music.start_default(&host).await.unwrap();
+        assert_eq!(music.state().cur["Title"], "Моя волна");
+        music.start_default(&host).await.unwrap();
+        music.transport(&host, "pause", Value::Null).await.unwrap();
+        assert!(music.state().paused);
+        music.start_default(&host).await.unwrap();
+        assert!(music.playing());
+        assert_eq!(music.active_provider_id().as_deref(), Some("yandex-music"));
+        music.transport(&host, "stop", Value::Null).await.unwrap();
+        music.start_default(&host).await.unwrap();
+        assert_eq!(music.active_provider_id().as_deref(), Some("youtube"));
+        music.transport(&host, "stop", Value::Null).await.unwrap();
+        music.start_default(&host).await.unwrap();
+        assert_eq!(music.state().cur["Title"], "Моя подборка");
+        music.transport(&host, "stop", Value::Null).await.unwrap();
+        assert_eq!(music.start_default(&host).await.unwrap_err(), "Нет доступа");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn yandex_music_aliases_matching_and_default_preference() {
         let dir = std::env::temp_dir().join(format!("jarvis-ym-{}", crate::settings::rand_hex(6)));
@@ -3130,6 +3867,24 @@ mod tests {
         assert_eq!(music.resolve_provider(&host, Some("youtube")).unwrap().id, "youtube");
         assert_eq!(music.resolve_provider(&host, Some("яндекс")).unwrap().id, "yandex-music");
 
+        let mut providers = host.music_providers();
+        assert_eq!(default_provider(providers.clone(), "youtube").id, "youtube");
+        assert_eq!(default_provider(providers.clone(), "").id, "yandex-music");
+        assert_eq!(default_provider(providers.clone(), "alice").id, "yandex-music");
+        // Без явного выбора неподключённый источник пропускается, но явный выбор пользователя (например ВК) всегда уважается.
+        providers.iter_mut().filter(|p| p.id == "yandex-music").for_each(|p| p.ready = false);
+        assert_eq!(default_provider(providers.clone(), "").id, "youtube");
+        assert_eq!(default_provider(providers.clone(), "yandex-music").id, "yandex-music");
+        let mut with_vk = providers.clone();
+        with_vk.push(MusicProvider {
+            id: "vk-music".into(),
+            name: "VK Музыка".into(),
+            pushes_state: false,
+            ready: false,
+            runtime: providers[0].runtime.clone(),
+        });
+        assert_eq!(default_provider(with_vk, "vk-music").id, "vk-music");
+
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3173,11 +3928,16 @@ mod tests {
             "дальше",
             "следующий",
             "следующий трек",
+            "следующее",
+            "пропусти трек",
         ] {
-            assert_eq!(command(phrase).map(|(op, _, _)| op), Some("related"), "{phrase}");
+            assert_eq!(command(phrase).map(|(op, _, _)| op), Some("next"), "{phrase}");
         }
         assert_eq!(command("сначала").map(|(op, _, _)| op), Some("seek"));
         assert_eq!(command("продолжи").map(|(op, _, _)| op), Some("resume"));
+        assert_eq!(command("продолжить").map(|(op, _, _)| op), Some("resume"));
+        assert_eq!(command("продолжить музыку").map(|(op, _, _)| op), Some("resume"));
+        assert_eq!(command("продолжить рассказ"), None);
         assert_eq!(command("продолжи музыку").map(|(op, _, _)| op), Some("resume"));
 
         for non_music in [
@@ -3385,7 +4145,14 @@ mod tests {
         assert_eq!(command("перемотай назад на 10 секунд").unwrap().1, json!({"delta": -10.0, "abs": false}));
         assert_eq!(command("отмотай на 15 секунд").unwrap().1, json!({"delta": -15.0, "abs": false}));
         // «пропусти» без длительности не уходит в seek
-        assert!(command("пропусти трек").is_none());
+        assert_eq!(command("пропусти трек").unwrap().0, "next");
+    }
+
+    #[test]
+    fn provider_likes_preserve_ids_and_require_explicit_support() {
+        assert_eq!(snapshot_likes(&json!({"liked_ids":[7]})), Value::Null);
+        assert_eq!(snapshot_likes(&json!({"can_like":true, "liked_ids":[7,"07",null]})),
+            json!({"ids":["7","07"]}));
     }
 
     #[test]
@@ -3427,5 +4194,48 @@ mod tests {
         assert_eq!(merged[3]["ID"], "yt-old");
         assert_eq!(merged[4]["ID"], "1002");
         assert_eq!(merged[4]["source"], "yandex-music");
+    }
+
+    #[test]
+    fn voice_pause_needs_real_status_and_honors_pcm_release() {
+        let mut reply = json!({"state":{"playing":false, "active":true, "paused":true, "cur":{"ID":"t1"}}});
+        assert!(voice_pause_ack(&json!({"ok":true}), "t1").is_none());
+        assert!(voice_pause_ack(&reply, "t2").is_none());
+        assert!(voice_pause_ack(&reply, "t1").is_some());
+        reply["state"]["pcm_released"] = false.into();
+        assert!(voice_pause_ack(&reply, "t1").is_none());
+        reply["state"]["pcm_released"] = true.into();
+        assert!(voice_pause_ack(&reply, "t1").is_some());
+        reply["state"]["playing"] = true.into();
+        assert!(voice_pause_ack(&reply, "t1").is_none());
+    }
+
+    #[test]
+    fn voice_pause_token_invalidated_by_user_transport_or_track_change() {
+        let m = Music::default();
+        *m.active_provider.lock().unwrap() = Some("vkpymusic".into());
+        m.set_remote(Remote {
+            playing: true,
+            active: true,
+            paused: false,
+            cur: json!({"ID": "trk-1", "Title": "One"}),
+            ..Default::default()
+        });
+        let seq0 = m.transport_seq.load(Ordering::Acquire);
+        let tok = VoicePauseToken { provider: "vkpymusic".into(), track_id: "trk-1".into(), seq: seq0 };
+        *m.voice_pause.lock().unwrap() = Some(tok.clone());
+
+        // User stops/pauses -> seq bumps and token clears
+        let seq1 = m.bump_transport_seq();
+        assert!(seq1 > seq0);
+        assert!(m.voice_pause.lock().unwrap().is_none());
+
+        // Re-arm token, then simulate plugin reporting another track
+        *m.voice_pause.lock().unwrap() = Some(VoicePauseToken { provider: "vkpymusic".into(), track_id: "trk-1".into(), seq: seq1 });
+        m.event_from("vkpymusic", "music.state", json!({
+            "playing": false, "active": true, "paused": true,
+            "cur": {"ID": "trk-2", "Title": "Two"}
+        }));
+        assert!(m.voice_pause.lock().unwrap().is_none());
     }
 }

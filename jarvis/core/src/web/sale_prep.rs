@@ -92,12 +92,20 @@ const PRESERVE_JARVIS_FILES: &[&str] = &[
 const WIPE_JARVIS_ITEMS: &[&str] = &[
     "settings.json",
     "settings.json.tmp",
+    "speaker-group.json",
+    "speaker-home.json",
+    "speaker-sync",
+    "mic-muted",
+    "mic-adc-cut",
     "settings.json.bak",
     "seed.json",
     "chatgpt-chat.json",
     "chatgpt-chat-archive.jsonl",
+    "profile-memory",
     "gemini-quota.json",
     "timers.json",
+    "delayed.json",
+    "timers-missed.json",
     "voiceprints.json",
     "music-recent.json",
     "counter.json",
@@ -108,6 +116,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "wake-profiles",
     "training",
     "backups",
+    "maintenance.json",
     "cache",
     "sounds-custom",
     "alarm-sound.bin",
@@ -121,6 +130,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "speaker-volume",
     "jarvisd.log",
     "jarvisd.prev.log",
+    "journal",
     "remote-access.json",
     "wireguard.conf",
     "xray.json",
@@ -471,13 +481,14 @@ pub(crate) async fn execute_sale_prep(
             if opts.reset_alice {
                 stop_quasar_daemons().await;
             }
+            let wpa_conf = crate::wifi::detect_wpa_conf_path();
             let report = tokio::task::spawn_blocking(move || {
                 run_sale_wipes(
                     &data_dir,
                     &opts,
                     Path::new("/data/quasar"),
                     Path::new("/data/bluez_data"),
-                    Path::new(crate::wifi::WPA_CONF_PATH),
+                    &wpa_conf,
                     Path::new("/var/db/dhcpcd"),
                 )
             })
@@ -557,12 +568,13 @@ pub(crate) async fn execute_alice_rebind(
                 log::warn!("перепривязка Алисы (ошибка settings.json): {e}");
             }
             stop_quasar_daemons().await;
+            let wpa_conf = crate::wifi::detect_wpa_conf_path();
             let report = tokio::task::spawn_blocking(move || {
                 run_alice_rebind_wipes(
                     &data_dir,
                     Path::new("/data/quasar"),
                     Path::new("/data/bluez_data"),
-                    Path::new(crate::wifi::WPA_CONF_PATH),
+                    &wpa_conf,
                     Path::new("/var/db/dhcpcd"),
                 )
             })
@@ -675,6 +687,8 @@ mod tests {
             "seed.json",
             "chatgpt-chat.json",
             "timers.json",
+            "delayed.json",
+            "timers-missed.json",
             "voiceprints.json",
             "music-recent.json",
             "counter.json",
@@ -734,6 +748,8 @@ mod tests {
             "seed.json",
             "chatgpt-chat.json",
             "timers.json",
+            "delayed.json",
+            "timers-missed.json",
             "voiceprints.json",
             "music-recent.json",
             "counter.json",

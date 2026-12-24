@@ -15,6 +15,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Cucumber output levels in dB relative to step 10. Level zero is always mute.
+const MIDI_DB: [f64;11] = [31.8,33.9,36.2,39.9,44.4,49.4,54.1,59.2,64.0,68.9,73.6];
+const MINI1_MASTER_PCT: [i64; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+fn volume_table() -> &'static [i64;11] {
+    static TABLE: std::sync::OnceLock<[i64;11]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        if std::path::Path::new("/sys/class/leds/cucumber:white:clock-a1").exists() {
+            std::array::from_fn(|i| if i==0 {0} else {softvol_pct(MIDI_DB[i]-MIDI_DB[10])})
+        } else if crate::mini1::supported() {
+            MINI1_MASTER_PCT
+        } else { DIRECT_MASTER_PCT }
+    })
+}
 const DIRECT_MASTER_PCT: [i64; 11] = [0, 15, 25, 35, 45, 55, 65, 75, 85, 93, 100];
 static MUTED: AtomicBool = AtomicBool::new(false);
 static PRE_MUTE_PCT: AtomicI64 = AtomicI64::new(-1);
@@ -24,7 +37,7 @@ pub fn is_alice_available() -> bool {
 }
 
 pub fn direct_master_pct(lvl: i64) -> i64 {
-    DIRECT_MASTER_PCT[lvl.clamp(0, 10) as usize]
+    volume_table()[lvl.clamp(0, 10) as usize]
 }
 
 /// Плавное отображение уровня громкости 0.0..10.0 в проценты ALSA Master (линейная интерполяция шагов).
@@ -33,14 +46,18 @@ pub fn direct_master_pct_f(level: f64) -> i64 {
     let lo = (lvl.floor() as usize).min(9);
     let hi = lo + 1;
     let frac = (lvl - lo as f64).clamp(0.0, 1.0);
-    let p0 = DIRECT_MASTER_PCT[lo] as f64;
-    let p1 = DIRECT_MASTER_PCT[hi] as f64;
+    let p0 = volume_table()[lo] as f64;
+    let p1 = volume_table()[hi] as f64;
     (p0 + (p1 - p0) * frac).round() as i64
 }
 
 /// Целевой уровень громкости колонки (0.0..10.0) для плавного будильника в момент `elapsed_s`.
 pub fn alarm_ramp_level(elapsed_s: f64, fade_in_s: u16, target_level: u8) -> f64 {
     let target = f64::from(target_level.clamp(1, 10));
+    if fade_in_s == crate::timers::GENTLE_RAMP_S {
+        let t = if elapsed_s.is_finite() { (elapsed_s / 60.0).clamp(0.0, 1.0) } else { 0.0 };
+        return 1.0 + (target - 1.0) * t;
+    }
     if fade_in_s == 0 {
         return target;
     }
@@ -58,7 +75,7 @@ pub fn alarm_ramp_master_pct(elapsed_s: f64, fade_in_s: u16, target_level: u8) -
 }
 
 pub fn master_level_from_pct(pct: i64) -> f64 {
-    DIRECT_MASTER_PCT
+    volume_table()
         .iter()
         .enumerate()
         .min_by_key(|&(_, p)| (p - pct).abs())
@@ -258,6 +275,79 @@ pub fn claim_step(dir: i64) -> bool {
 /// Шаг от штатного распознавателя: запоминаем, чтобы расшифровка той же фразы не шагнула второй раз.
 pub fn note_step(dir: i64) {
     *LAST_STEP.lock().unwrap() = Some((dir.signum(), Instant::now()));
+}
+
+/// Последний шаг кнопками по 5 %: уровень с половинкой и какой Master он дал.
+static FINE: LazyLock<Mutex<Option<(f64, i64)>>> = LazyLock::new(Mutex::default);
+
+/// Шаг кнопками громкости по 5 % (полуровня: 5, 10, 15 … 100). Возвращает уровень 0.0..10.0.
+/// С Алисой или во время будильника — обычный шаг на целый уровень.
+pub fn step_volume_fine(dir: i64) -> f64 {
+    if is_alarm_vol_active() || is_alice_available() {
+        return step_volume(dir) as f64;
+    }
+    let _write = VOLUME_WRITE.lock().unwrap();
+    // Кнопки жмут подряд: только что выставленному уровню верим без повторного чтения amixer
+    // (каждый запуск amixer на колонке — десятки миллисекунд, а шагов бывает много подряд).
+    let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4)) && ducked_level().is_none();
+    let cached = FINE.lock().unwrap().filter(|_| fresh).map(|(level, _)| level);
+    let current = cached.unwrap_or_else(|| {
+        let pct_now = master_percent();
+        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+            .unwrap_or_else(|| speaker_volume().unwrap_or(5) as f64)
+    });
+    let next = ((current * 2.0).round() + dir.signum() as f64).clamp(0.0, 20.0) / 2.0;
+    let pct = direct_master_pct_f(next);
+    let applied = match amixer_set_read(&format!("{pct}%")) {
+        Ok(applied) => applied,
+        Err(e) => {
+            log::info!("громкость: {e}");
+            return current;
+        }
+    };
+    let rounded = next.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((next, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((next, applied.unwrap_or(pct)));
+    log::info!("громкость колонки: {:.0}%", next * 10.0);
+    next
+}
+
+/// Громкость колонки в процентах 0..100 с шагом 5 (None — неизвестна).
+pub fn speaker_percent() -> Option<i64> {
+    let fine = if alarm_active_level().is_some() || ducked_level().is_some() {
+        None
+    } else {
+        let pct_now = master_percent();
+        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+    };
+    let level = fine.or_else(|| speaker_volume().map(|l| l as f64))?;
+    Some(((level * 2.0).round() * 5.0) as i64)
+}
+
+/// Громкость колонки в процентах из панели. Без Алисы — точно (шаг 5 %), с Алисой и в будильнике —
+/// по её шкале 0..10. Возвращает выставленный процент.
+pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
+    let pct = (pct.clamp(0, 100) as f64 / 5.0).round() as i64 * 5;
+    let level = pct as f64 / 10.0;
+    let _write = VOLUME_WRITE.lock().unwrap();
+    if is_alarm_vol_active() || is_alice_available() {
+        let lvl = level.round() as i64;
+        apply_volume_level(lvl)?;
+        return Ok(lvl * 10);
+    }
+    let master = direct_master_pct_f(level);
+    amixer_set(&[&format!("{master}%")])?;
+    let rounded = level.round() as i64;
+    save_volume(rounded);
+    remember_live_level(rounded);
+    *LIVE_VOL.lock().unwrap() = Some((level, Instant::now()));
+    crate::vqe_ctl::set_volume(rounded);
+    *FINE.lock().unwrap() = Some((level, master_percent().unwrap_or(master)));
+    log::info!("громкость колонки: {pct}%");
+    Ok(pct)
 }
 
 /// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
@@ -524,44 +614,264 @@ pub fn parse_volume_line(b: &str) -> (Option<f64>, String) {
     (Some((v * 20.0).round() / 2.0), stamp) // 0.55 → 5.5
 }
 
-fn has_android_media() -> bool {
-    Path::new("/system/bin/media").is_file()
+const ANDROID_VOL_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct AndroidVolCache {
+    pct: i64,
+    raw: i64,
+    min: i64,
+    max: i64,
+    updated_at: Instant,
 }
 
-fn parse_android_media_volume(s: &str) -> Option<i64> {
-    let idx = s.find("volume is ")?;
-    let rest = &s[idx + "volume is ".len()..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
+static ANDROID_VOL_CACHE: LazyLock<Mutex<Option<AndroidVolCache>>> = LazyLock::new(|| Mutex::new(None));
+
+fn has_android_media() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| Path::new("/system/bin/media").is_file())
+}
+
+fn parse_leading_i64(s: &str) -> Option<i64> {
+    let trimmed = s.trim_start();
+    let mut end = 0;
+    for (i, c) in trimmed.char_indices() {
+        if c.is_ascii_digit() || (i == 0 && c == '-') {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 || (end == 1 && trimmed.starts_with('-')) {
         return None;
     }
-    digits.parse::<i64>().ok().map(|v| v.clamp(0, 100))
+    trimmed[..end].parse().ok()
+}
+
+fn parse_android_media_volume(s: &str) -> Option<(i64, i64, i64)> {
+    let after = s.split("volume is ").nth(1)?;
+    let raw = parse_leading_i64(after)?;
+    let (min, max) = if let Some(range) = after.split("in range [").nth(1) {
+        let body = range.split(']').next()?;
+        let (min_s, max_s) = body.split_once("..")?;
+        (min_s.trim().parse::<i64>().ok()?, max_s.trim().parse::<i64>().ok()?)
+    } else {
+        (0, 100)
+    };
+    (max > min).then_some((raw, min, max))
+}
+
+fn parse_dumpsys_music_volume(s: &str) -> Option<(i64, i64, i64)> {
+    let mut in_music = false;
+    let mut min = None;
+    let mut max = None;
+    let mut raw = None;
+    for line in s.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("- STREAM_MUSIC:") {
+            in_music = true;
+            continue;
+        }
+        if in_music && trimmed.starts_with("- STREAM_") {
+            break;
+        }
+        if !in_music {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Min:") {
+            min = parse_leading_i64(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Max:") {
+            max = parse_leading_i64(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("Current:") {
+            raw = rest
+                .split("2 (speaker):")
+                .nth(1)
+                .and_then(parse_leading_i64)
+                .or_else(|| rest.split(':').nth(1).and_then(parse_leading_i64));
+        }
+    }
+    let (raw, min, max) = (raw?, min?, max?);
+    (max > min).then_some((raw, min, max))
+}
+
+fn android_raw_to_pct(raw: i64, min: i64, max: i64) -> i64 {
+    let span = (max - min).max(1);
+    let clamped = raw.clamp(min, max);
+    ((clamped - min) * 100 + span / 2) / span
+}
+
+fn android_pct_to_raw(pct: i64, min: i64, max: i64) -> i64 {
+    let span = (max - min).max(1);
+    min + (pct.clamp(0, 100) * span + 50) / 100
 }
 
 fn android_media_get() -> Option<i64> {
-    let out = Command::new("/system/bin/media")
+    if let Some(c) = *ANDROID_VOL_CACHE.lock().unwrap()
+        && c.updated_at.elapsed() < ANDROID_VOL_CACHE_TTL
+    {
+        return Some(c.pct);
+    }
+    let parsed = Command::new("/system/bin/dumpsys")
         .env("ANDROID_ROOT", "/system")
         .env("ANDROID_DATA", "/data")
-        .args(["volume", "--stream", "3", "--get"])
+        .arg("audio")
         .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    parse_android_media_volume(&stdout).or_else(|| parse_android_media_volume(&stderr))
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_dumpsys_music_volume(&String::from_utf8_lossy(&o.stdout)))
+        .or_else(|| {
+            let out = Command::new("/system/bin/media")
+                .env("ANDROID_ROOT", "/system")
+                .env("ANDROID_DATA", "/data")
+                .args(["volume", "--stream", "3", "--get"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())?;
+            parse_android_media_volume(&String::from_utf8_lossy(&out.stdout))
+        })?;
+    let (raw, min, max) = parsed;
+    let pct = android_raw_to_pct(raw, min, max);
+    *ANDROID_VOL_CACHE.lock().unwrap() = Some(AndroidVolCache {
+        pct,
+        raw,
+        min,
+        max,
+        updated_at: Instant::now(),
+    });
+    Some(pct)
 }
 
-fn android_media_set(pct: i64) -> Result<(), String> {
-    let pct = pct.clamp(0, 100).to_string();
+fn android_media_set(pct: i64) -> Result<i64, String> {
+    let cached = *ANDROID_VOL_CACHE.lock().unwrap();
+    let (min, max) = if let Some(c) = cached {
+        (c.min, c.max)
+    } else {
+        let _ = android_media_get();
+        ANDROID_VOL_CACHE
+            .lock()
+            .unwrap()
+            .map(|c| (c.min, c.max))
+            .unwrap_or((0, 100))
+    };
+    let raw = android_pct_to_raw(pct, min, max);
+    let applied_pct = android_raw_to_pct(raw, min, max);
+    if let Some(c) = *ANDROID_VOL_CACHE.lock().unwrap()
+        && c.updated_at.elapsed() < ANDROID_VOL_CACHE_TTL
+        && c.raw == raw
+        && c.min == min
+        && c.max == max
+    {
+        return Ok(applied_pct);
+    }
     let out = Command::new("/system/bin/media")
         .env("ANDROID_ROOT", "/system")
         .env("ANDROID_DATA", "/data")
-        .args(["volume", "--stream", "3", "--set", &pct])
+        .args(["volume", "--stream", "3", "--set", &raw.to_string()])
         .output()
         .map_err(|e| format!("media volume: {e}"))?;
     if out.status.success() {
-        Ok(())
+        *ANDROID_VOL_CACHE.lock().unwrap() = Some(AndroidVolCache {
+            pct: applied_pct,
+            raw,
+            min,
+            max,
+            updated_at: Instant::now(),
+        });
+        Ok(applied_pct)
     } else {
         Err("media volume не смог изменить громкость".into())
+    }
+}
+
+fn android_set_arg(arg: &str) -> Result<i64, String> {
+    match arg {
+        "mute" => {
+            if let Some(cur) = android_media_get().filter(|&p| p > 0) {
+                PRE_MUTE_PCT.store(cur, Ordering::Relaxed);
+            }
+            android_media_set(0)
+        }
+        "unmute" => {
+            let prev = PRE_MUTE_PCT.swap(-1, Ordering::Relaxed);
+            let pct = if prev > 0 { prev } else { direct_master_pct(4) };
+            android_media_set(pct)
+        }
+        s if s.ends_with('%') => {
+            let pct = s
+                .trim_end_matches('%')
+                .parse::<i64>()
+                .map_err(|_| "некорректный процент media volume".to_string())?;
+            android_media_set(pct)
+        }
+        _ => Err("неподдерживаемый аргумент media volume".into()),
+    }
+}
+
+fn parse_mini1_arg(arg: &str) -> Result<String, String> {
+    if matches!(arg, "mute" | "unmute") {
+        Ok(arg.to_owned())
+    } else if let Some(pct) = arg.strip_suffix('%').and_then(|n| n.trim().parse::<i64>().ok()) {
+        Ok(crate::mini1::step(pct).to_string())
+    } else {
+        Err("неизвестная команда громкости Мини 1".into())
+    }
+}
+
+fn mini1_set_arg(arg: &str) -> Result<i64, String> {
+    let cmd = parse_mini1_arg(arg)?;
+    crate::mini1::master(Some(&cmd))
+}
+
+fn amixer_bin() -> &'static str {
+    static BIN: OnceLock<&'static str> = OnceLock::new();
+    BIN.get_or_init(|| {
+        ["/system/workdir/bin/amixer", "/usr/bin/amixer", "/bin/amixer"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or("amixer")
+    })
+}
+
+fn amixer_cmd(args: &[&str]) -> Command {
+    let mut cmd = Command::new(amixer_bin());
+    cmd.args(args);
+    if Path::new("/system/vendor/quasar/libs").is_dir() || Path::new("/system/vendor/quasar/lib").is_dir() {
+        cmd.env(
+            "LD_LIBRARY_PATH",
+            "/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib",
+        );
+    }
+    cmd
+}
+
+fn run_amixer(tail: &[&str]) -> Result<std::process::Output, String> {
+    let mut card0 = Vec::with_capacity(2 + tail.len());
+    card0.extend_from_slice(&["-c", "0"]);
+    card0.extend_from_slice(tail);
+    let first = amixer_cmd(&card0).output();
+    if let Ok(out) = &first
+        && out.status.success()
+    {
+        return first.map_err(|e| e.to_string());
+    }
+    let second = amixer_cmd(tail).output();
+    match second {
+        Ok(out) if out.status.success() => Ok(out),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let txt = err.trim();
+            let detail: String = if txt.is_empty() {
+                String::from_utf8_lossy(&out.stdout).trim().chars().take(120).collect()
+            } else {
+                txt.chars().take(120).collect()
+            };
+            Err(if detail.is_empty() {
+                format!("amixer ({}): завершился с {}", amixer_bin(), out.status)
+            } else {
+                format!("amixer ({}, {}): {detail}", amixer_bin(), out.status)
+            })
+        }
+        Err(e) => Err(format!("amixer ({}): {e}", amixer_bin())),
     }
 }
 
@@ -570,9 +880,11 @@ fn master_percent() -> Option<i64> {
     if has_android_media() {
         return android_media_get();
     }
+    if crate::mini1::has_master() {
+        return crate::mini1::master(None).ok().map(crate::mini1::pct);
+    }
     // -c 0 — сразу карта колонки: без него amixer разбирает весь конфиг ALSA и во время музыки думает 2+ с
-    let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
-    let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
+    let out = run_amixer(&["sget", "Master"]).ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
     let i = s.find('[')?;
     let rest = &s[i + 1..];
@@ -585,8 +897,10 @@ fn master_state() -> Option<(i64, Option<f64>)> {
     if has_android_media() {
         return android_media_get().map(|p| (p, None));
     }
-    let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
-    let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
+    if crate::mini1::has_master() {
+        return crate::mini1::master(None).ok().map(|s| (crate::mini1::pct(s), None));
+    }
+    let out = run_amixer(&["sget", "Master"]).ok()?;
     parse_master(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -609,7 +923,8 @@ fn parse_master(s: &str) -> Option<(i64, Option<f64>)> {
 // Убавляем Master, а Джарвис на это время играет мимо softvol (в его slave) и сам
 // умножает голос на прежний уровень Master: музыка тише, голос как был.
 
-const DUCK_DB: f64 = 14.0;
+/// Глубина приглушения по умолчанию, дБ; в настройках `alice_duck_db`.
+pub const DEFAULT_DUCK_DB: f64 = 14.0;
 // softvol по умолчанию: −51…0 дБ линейно по 256 шагам
 const SOFTVOL_MIN_DB: f64 = -51.0;
 
@@ -618,18 +933,31 @@ struct Duck {
     ducked_pct: i64,
     pre_level: f64,
     gain: f64,
+    /// Разговор закончен, громкость плавно возвращается: номер подъёма, чтобы старый не мешал новому.
+    rising: Option<u64>,
 }
 
 static DUCK: Mutex<Option<Duck>> = Mutex::new(None);
 static DUCK_WANTED: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+static DUCK_DEPTH: OnceLock<Box<dyn Fn() -> f64 + Send + Sync>> = OnceLock::new();
 
 /// Когда музыку надо приглушить (играет Алиса, а не плеер Джарвиса).
 pub fn set_duck_wanted(f: impl Fn() -> bool + Send + Sync + 'static) {
     let _ = DUCK_WANTED.set(Box::new(f));
 }
 
+/// Насколько убавлять Master (дБ). Читается при каждом приглушении, перезапуск не нужен.
+pub fn set_duck_depth(f: impl Fn() -> f64 + Send + Sync + 'static) {
+    let _ = DUCK_DEPTH.set(Box::new(f));
+}
+
+fn duck_db() -> f64 {
+    DUCK_DEPTH.get().map_or(DEFAULT_DUCK_DB, |depth| depth())
+}
+
+/// Музыка приглушена под разговор. Пока громкость уже возвращается — нет: новый разговор её снова убавит.
 pub fn is_ducked() -> bool {
-    DUCK.lock().unwrap().is_some()
+    DUCK.lock().unwrap().as_ref().is_some_and(|d| d.rising.is_none())
 }
 
 /// Перед голосом Джарвиса: приглушить сразу, чтобы и первый ответ («Да?») шёл мимо Master,
@@ -675,15 +1003,36 @@ fn quoted_after<'a>(block: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..rest.find('"')?])
 }
 
-fn softvol_slave(conf: &str) -> Option<String> {
+fn softvol_block(conf: &str) -> Option<&str> {
     let default = pcm_block(conf, "default")?;
-    let playback = quoted_after(default, "playback.pcm")?;
-    let vol = pcm_block(conf, playback)?;
+    pcm_block(conf, quoted_after(default, "playback.pcm")?)
+}
+
+/// Нижний край шкалы Master: у Миди в конфигурации −60 дБ, а не −51 по умолчанию.
+fn softvol_min_db(conf: &str) -> f64 {
+    softvol_block(conf)
+        .and_then(|b| b.split_once("min_dB"))
+        .and_then(|(_, v)| v.split_whitespace().next()?.parse::<f64>().ok())
+        .filter(|v| (-120.0..-10.0).contains(v))
+        .unwrap_or(SOFTVOL_MIN_DB)
+}
+
+/// Процент Master, который тише нынешнего на `depth` дБ. Шаг шкалы считаем по самой колонке.
+fn ducked_pct(pct: i64, db: f64, min_db: f64, depth: f64) -> i64 {
+    let step = (db - min_db) / pct.max(1) as f64;
+    if step <= 0.0 { return pct; }
+    ((pct as f64 - depth / step).round() as i64).max(1)
+}
+
+fn softvol_slave(conf: &str) -> Option<String> {
+    let vol = softvol_block(conf)?;
     if !vol.contains("softvol") || !vol.contains("Master") {
         return None;
     }
     let slave = quoted_after(vol, "slave.pcm")?;
-    pcm_block(conf, slave).map(|_| slave.to_string())
+    let block = pcm_block(conf, slave)?;
+    // У Миди за регулятором сразу dmix на 4 канала: моно он не примет, нужен преобразователь.
+    Some(if block.contains("type plug") { slave.to_string() } else { format!("plug:{slave}") })
 }
 
 fn softvol_db(pct: i64) -> f64 {
@@ -708,33 +1057,139 @@ pub fn duck_begin() -> bool {
     if is_alarm_vol_active() || is_muted() || bypass_pcm().is_none() {
         return false;
     }
-    if DUCK.lock().unwrap().is_some() {
+    if let Some(d) = DUCK.lock().unwrap().as_mut() {
+        // Позвали снова, пока музыка поднималась: прежний уровень уже известен, просто убавляем.
+        if d.rising.take().is_some() {
+            save_duck_marker(d.pre_pct, d.ducked_pct);
+            let _ = amixer_set(&[&format!("{}%", d.ducked_pct)]);
+        }
         return true;
     }
     let Some((pct, db)) = master_state() else { return false };
     let db = db.unwrap_or_else(|| softvol_db(pct));
-    let ducked_pct = softvol_pct(db - DUCK_DB).max(1);
+    static MIN_DB: OnceLock<f64> = OnceLock::new();
+    let min_db = *MIN_DB.get_or_init(|| softvol_min_db(&std::fs::read_to_string("/etc/asound.conf").unwrap_or_default()));
+    let ducked_pct = ducked_pct(pct, db, min_db, duck_db());
     if ducked_pct >= pct {
         return false;
     }
     let pre_level = speaker_level();
-    *DUCK.lock().unwrap() = Some(Duck { pre_pct: pct, ducked_pct, pre_level, gain: 10f64.powf(db / 20.0) });
+    *DUCK.lock().unwrap() = Some(Duck { pre_pct: pct, ducked_pct, pre_level, gain: 10f64.powf(db / 20.0), rising: None });
+    save_duck_marker(pct, ducked_pct);
     if amixer_set(&[&format!("{ducked_pct}%")]).is_err() {
         *DUCK.lock().unwrap() = None;
+        clear_duck_marker();
         return false;
     }
     if let Some((now, _)) = master_state()
         && let Some(d) = DUCK.lock().unwrap().as_mut()
     {
         d.ducked_pct = now;
+        save_duck_marker(d.pre_pct, now);
     }
     true
 }
 
-/// Вернуть Master. Если громкость за разговор меняли («громче», панель) — оставляем новую.
+// Метка «Master приглушён» в /tmp: если Джарвис упал посреди разговора, при старте вернём громкость.
+fn duck_marker_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("jarvisd-duck-master")
+}
+
+fn save_duck_marker(pre_pct: i64, ducked_pct: i64) {
+    let _ = std::fs::write(duck_marker_path(), format!("{pre_pct} {ducked_pct}"));
+}
+
+fn clear_duck_marker() {
+    let _ = std::fs::remove_file(duck_marker_path());
+}
+
+/// Что вернуть в Master по метке: прежний процент, если сейчас там всё ещё приглушённый.
+/// Если за это время громкость меняли руками, оставляем как есть.
+fn stale_duck_restore(marker: &str, now_pct: i64) -> Option<i64> {
+    let mut it = marker.split_whitespace().map(|v| v.parse::<i64>().ok());
+    let (pre, ducked) = (it.next()??, it.next()??);
+    ((now_pct - ducked).abs() <= 1 && pre > now_pct).then_some(pre.clamp(0, 100))
+}
+
+/// При старте: если прошлый запуск упал приглушённым, не оставлять музыку тихой.
+pub fn recover_stale_duck() {
+    let path = duck_marker_path();
+    let Ok(marker) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    if is_ducked() {
+        return;
+    }
+    let Some((now, _)) = master_state() else { return };
+    if let Some(pre) = stale_duck_restore(&marker, now) {
+        let _ = amixer_set(&[&format!("{pre}%")]);
+        log::info!("громкость колонки возвращена после прерванного разговора: {now}% → {pre}%");
+    }
+}
+
+/// За сколько музыка возвращается после разговора. Шаг softvol постоянный в дБ, поэтому
+/// равные шаги процентов на слух звучат ровно.
+const DUCK_RISE: Duration = Duration::from_millis(1400);
+const DUCK_RISE_STEP: Duration = Duration::from_millis(50);
+
+/// Уровень Master через `elapsed` после начала подъёма.
+fn rising_pct(from: i64, to: i64, elapsed: Duration) -> i64 {
+    let x = (elapsed.as_secs_f64() / DUCK_RISE.as_secs_f64()).clamp(0.0, 1.0);
+    from + ((to - from) as f64 * x).round() as i64
+}
+
+/// Плавно вернуть музыку после разговора. Сразу возвращается, поднимает фоновый поток.
+/// Кнопка громкости или новый разговор подъём прерывают.
+pub fn duck_release() {
+    if has_android_media() {
+        let Some(d) = DUCK.lock().unwrap().take() else { return };
+        clear_duck_marker();
+        let _ = amixer_set(&[&format!("{}%", d.pre_pct)]);
+        return;
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (from, to) = {
+        let mut duck = DUCK.lock().unwrap();
+        let Some(d) = duck.as_mut().filter(|d| d.rising.is_none()) else { return };
+        d.rising = Some(id);
+        (d.ducked_pct, d.pre_pct)
+    };
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut shown = from;
+        loop {
+            {
+                // Замок держим на весь шаг: новое приглушение не должно попасть между чтением и записью.
+                let mut duck = DUCK.lock().unwrap();
+                if duck.as_ref().is_none_or(|d| d.rising != Some(id)) { return; }
+                let next = rising_pct(from, to, start.elapsed());
+                let changed = master_state().is_none_or(|(now, _)| (now - shown).abs() > 1);
+                if changed || shown == to {
+                    *duck = None;
+                    clear_duck_marker();
+                    return;
+                }
+                if next != shown {
+                    if amixer_set(&[&format!("{next}%")]).is_err() {
+                        let _ = amixer_set(&[&format!("{to}%")]);
+                        *duck = None;
+                        clear_duck_marker();
+                        return;
+                    }
+                    shown = next;
+                    save_duck_marker(to, next);
+                }
+            }
+            std::thread::sleep(DUCK_RISE_STEP);
+        }
+    });
+}
+
+/// Вернуть Master сразу (перед будильником). Если громкость за разговор меняли («громче», панель) — оставляем новую.
 pub fn duck_end() {
     let Some(d) = DUCK.lock().unwrap().take() else { return };
-    if master_state().is_some_and(|(now, _)| (now - d.ducked_pct).abs() <= 1) {
+    clear_duck_marker();
+    if d.rising.is_some() || master_state().is_some_and(|(now, _)| (now - d.ducked_pct).abs() <= 1) {
         let _ = amixer_set(&[&format!("{}%", d.pre_pct)]);
     }
 }
@@ -769,8 +1224,7 @@ pub fn android_listen_duck_begin() {
     }
     let Some(cur) = android_media_get() else { return };
     let Some(ducked) = android_duck_target(cur) else { return };
-    if android_media_set(ducked).is_ok() {
-        let actual = android_media_get().unwrap_or(ducked);
+    if let Ok(actual) = android_media_set(ducked) {
         *ANDROID_DUCK.lock().unwrap() = Some((cur, actual));
     }
 }
@@ -786,46 +1240,36 @@ pub fn android_listen_duck_end() {
     }
 }
 
+/// Выставить Master одним запуском amixer и сразу узнать, какой процент получился
+/// (amixer печатает новое состояние; округление до шага регулятора видно только там).
+fn amixer_set_read(value: &str) -> Result<Option<i64>, String> {
+    if has_android_media() {
+        return android_set_arg(value).map(Some);
+    }
+    if crate::mini1::has_master() {
+        return mini1_set_arg(value).map(|s| Some(crate::mini1::pct(s)));
+    }
+    let out = run_amixer(&["sset", "Master", value])?;
+    Ok(parse_master(&String::from_utf8_lossy(&out.stdout)).map(|(pct, _)| pct))
+}
+
 fn amixer_set(args: &[&str]) -> Result<(), String> {
     if has_android_media() {
         for &arg in args {
-            match arg {
-                "mute" => {
-                    if let Some(cur) = android_media_get().filter(|&p| p > 0) {
-                        PRE_MUTE_PCT.store(cur, Ordering::Relaxed);
-                    }
-                    return android_media_set(0);
-                }
-                "unmute" => {
-                    let prev = PRE_MUTE_PCT.swap(-1, Ordering::Relaxed);
-                    let pct = if prev > 0 { prev } else { direct_master_pct(4) };
-                    return android_media_set(pct);
-                }
-                s if s.ends_with('%') => {
-                    if let Ok(pct) = s.trim_end_matches('%').parse::<i64>() {
-                        return android_media_set(pct);
-                    }
-                }
-                _ => {}
+            if matches!(arg, "mute" | "unmute") || arg.ends_with('%') {
+                return android_set_arg(arg).map(|_| ());
             }
         }
         return Err("неподдерживаемый аргумент media volume".into());
     }
-    let ok = Command::new("amixer")
-        .args(["-c", "0", "sset", "Master"])
-        .args(args)
-        .output()
-        .is_ok_and(|o| o.status.success())
-        || Command::new("amixer")
-            .args(["sset", "Master"])
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success());
-    if ok {
-        Ok(())
-    } else {
-        Err("amixer не смог изменить Master".into())
+    if crate::mini1::has_master() {
+        let arg = args.first().copied().ok_or("пустая команда громкости")?;
+        return mini1_set_arg(arg).map(|_| ());
     }
+    let mut full = Vec::with_capacity(2 + args.len());
+    full.extend_from_slice(&["sset", "Master"]);
+    full.extend_from_slice(args);
+    run_amixer(&full).map(|_| ())
 }
 
 static SAVED_VOLUME: OnceLock<PathBuf> = OnceLock::new();
@@ -938,13 +1382,41 @@ pub fn set_mute(mute: bool) -> Result<(), String> {
 }
 
 fn apply_mute(mute: bool) -> Result<(), String> {
+    // This is the speaker switch. The microphone has its own hardware latch and VQE control.
+    amixer_set(&[if mute { "mute" } else { "unmute" }])?;
     MUTED.store(mute, Ordering::Release);
-    crate::vqe_ctl::set_mute(mute);
-    amixer_set(&[if mute { "mute" } else { "unmute" }])
+    Ok(())
 }
 
 pub fn is_muted() -> bool {
     MUTED.load(Ordering::Acquire)
+}
+
+pub fn hardware_status() -> serde_json::Value {
+    let mini1 = crate::mini1::has_master();
+    let mini1_step = mini1.then(|| crate::mini1::master(None).ok()).flatten();
+    let master_pct = if mini1 {
+        mini1_step.map(crate::mini1::pct)
+    } else {
+        master_percent()
+    };
+    serde_json::json!({
+        "backend": if mini1 {
+            "mini1-pcm"
+        } else if has_android_media() {
+            "android-media"
+        } else {
+            "amixer"
+        },
+        "mini1_supported": crate::mini1::supported(),
+        "mini1_step": mini1_step,
+        "master_pct": master_pct,
+        "level": speaker_volume(),
+        "percent": speaker_percent(),
+        "muted": is_muted(),
+        "alice": is_alice_available(),
+        "ducked": is_ducked(),
+    })
 }
 
 struct AlarmVol {
@@ -1066,9 +1538,7 @@ fn set_alarm_volume(level: i64) -> Option<Result<(), String>> {
 pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
     let _write = VOLUME_WRITE.lock().unwrap();
     let target_level = target_level.clamp(1, 10);
-    if is_ducked() {
-        duck_end();
-    }
+    duck_end();
     let existing = {
         let st = ALARM_VOL.lock().unwrap();
         st.as_ref().map(|a| (a.pre_master_pct, a.pre_level, a.pre_muted))
@@ -1080,7 +1550,7 @@ pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
     if pre_muted {
         let _ = apply_mute(false);
     }
-    let start_level = if fade_in_s > 0 { 0.0 } else { f64::from(target_level) };
+    let start_level = alarm_ramp_level(0.0,fade_in_s,target_level);
     let start_pct = direct_master_pct_f(start_level);
     let alice_worker_active = VOL.lock().unwrap().busy;
     let hw_ok = !alice_worker_active && pre_master_pct.is_some() && amixer_set(&[&format!("{start_pct}%")]).is_ok();
@@ -1101,7 +1571,8 @@ pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
         });
         if fade_in_s > 0 {
             log::info!(
-                "будильник: плавная громкость 0 → {target_level} за {fade_in_s} с (Master {start_pct}% → {}%)",
+                "будильник: плавная громкость {start_level} → {target_level} за {} с (Master {start_pct}% → {}%)",
+                if fade_in_s == crate::timers::GENTLE_RAMP_S { 60 } else { fade_in_s },
                 direct_master_pct(i64::from(target_level))
             );
         } else {
@@ -1198,6 +1669,7 @@ pub fn alarm_vol_end() {
 pub enum VolumeAction {
     Set(i64),
     Step(i64),
+    StationStep(i64),
     Mute(bool),
 }
 
@@ -1212,6 +1684,8 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
         .iter()
         .find_map(|suffix| t.strip_suffix(suffix))
         .unwrap_or(t);
+    // An explicit destination overrides the active Bluetooth source.
+    let step = |d| if bare == t { VolumeAction::Step(d) } else { VolumeAction::StationStep(d) };
     if [
         "выключи звук",
         "выруби звук",
@@ -1239,7 +1713,7 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
     ]
     .contains(&bare)
     {
-        return Some(VolumeAction::Step(1));
+        return Some(step(1));
     }
     if [
         "тише",
@@ -1252,7 +1726,7 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
     ]
     .contains(&bare)
     {
-        return Some(VolumeAction::Step(-1));
+        return Some(step(-1));
     }
     let t = ["поставь ", "установи ", "выставь ", "сделай ", "измени ", "поменяй ",
         "увеличь ", "уменьши ", "прибавь ", "убавь "]
@@ -1478,6 +1952,56 @@ pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn music_rises_smoothly_after_a_dialogue() {
+        let at = |ms| rising_pct(48, 72, Duration::from_millis(ms));
+        assert_eq!((at(0), at(700), at(1400), at(5000)), (48, 60, 72, 72));
+        // Миди: 60 дБ на 100% шкалы. Ни один шаг не громче полутора децибел.
+        for ms in (0..1400).step_by(80) {
+            assert!(((at(ms + 80) - at(ms)) as f64) * 0.6 <= 1.5, "{ms} мс");
+        }
+    }
+
+    // /etc/asound.conf Станции Миди
+    const MIDI_ASOUND: &str = r#"
+pcm.mixer {
+  type dmix
+  ipc_key 1024
+  slave {
+    pcm "hw:0,0"
+    channels 4
+    rate 96000
+
+    buffer_size 15360
+    period_size 1920
+  }
+}
+
+pcm.speakers {
+  type softvol
+  min_dB -60.0
+
+  slave.pcm {
+    type plug
+    slave.pcm "mixer"
+
+    rate_converter "speexrate_medium"
+    route_policy duplicate
+  }
+
+  control {
+    name "Master Playback Volume"
+  }
+}
+
+pcm.!default {
+  type asym
+
+  playback.pcm "speakers"
+  capture.pcm "loopback"
+}
+"#;
+
     // /etc/asound.conf Станции Лайт (прошивка 0.369)
     const LITE_ASOUND: &str = r#"pcm.!default {
   type asym
@@ -1543,7 +2067,26 @@ pcm.dmix_spk {
         assert_eq!(softvol_pct(-51.0), 0);
         assert!((softvol_db(55) + 22.95).abs() < 0.01);
         // приглушение на 14 дБ с уровня 5 (55%)
-        assert_eq!(softvol_pct(softvol_db(55) - DUCK_DB), 28);
+        assert_eq!(ducked_pct(55, softvol_db(55), SOFTVOL_MIN_DB, DEFAULT_DUCK_DB), 28);
+        // Миди: шкала от −60 дБ, при 72% регулятор показывает −17.68 дБ, при 48% около −31.7
+        assert_eq!(ducked_pct(72, -17.68, -60.0, DEFAULT_DUCK_DB), 48);
+        assert_eq!(ducked_pct(10, -54.0, -60.0, 30.0), 1);
+        assert_eq!(ducked_pct(1, -60.0, -60.0, 14.0), 1);
+        assert_eq!(softvol_min_db(""), SOFTVOL_MIN_DB);
+        assert_eq!(softvol_min_db(MIDI_ASOUND), -60.0);
+        assert_eq!(softvol_min_db(LITE_ASOUND), SOFTVOL_MIN_DB);
+        assert_eq!(softvol_slave(MIDI_ASOUND).as_deref(), Some("plug:mixer"));
+    }
+
+    #[test]
+    fn stale_duck_marker_restores_only_untouched_master() {
+        assert_eq!(stale_duck_restore("55 28", 28), Some(55));
+        assert_eq!(stale_duck_restore("55 28", 29), Some(55));
+        // громкость успели поменять руками — не трогаем
+        assert_eq!(stale_duck_restore("55 28", 40), None);
+        assert_eq!(stale_duck_restore("55 28", 55), None);
+        assert_eq!(stale_duck_restore("мусор", 28), None);
+        assert_eq!(stale_duck_restore("", 28), None);
     }
 
     #[test]
@@ -1563,6 +2106,9 @@ pcm.dmix_spk {
         assert_eq!(master_level_from_pct(55), 5.0);
         assert_eq!(parse_volume_command("сделай погромче"), Some(VolumeAction::Step(1)));
         assert_eq!(parse_volume_command("тише"), Some(VolumeAction::Step(-1)));
+        assert_eq!(parse_volume_command("Джарвис, громче на колонке"), Some(VolumeAction::StationStep(1)));
+        assert_eq!(parse_volume_command("убавь громкость колонки"), Some(VolumeAction::StationStep(-1)));
+        assert_eq!(parse_volume_command("тише на колонке, пожалуйста"), Some(VolumeAction::StationStep(-1)));
         assert_eq!(parse_volume_command("громкость на 7"), Some(VolumeAction::Set(7)));
         assert_eq!(parse_volume_command("громкость пять"), Some(VolumeAction::Set(5)));
         assert_eq!(parse_volume_command("поставь громкость на пять процентов"), Some(VolumeAction::Set(1)));
@@ -1592,6 +2138,25 @@ pcm.dmix_spk {
     }
 
     #[test]
+    fn gentle_alarm_starts_at_one_and_never_overshoots() {
+        for target in 1..=10u8 {
+            let at = |s| alarm_ramp_level(s, crate::timers::GENTLE_RAMP_S, target);
+            assert_eq!(at(0.0), 1.0);
+            assert_eq!(at(30.0), (1.0 + f64::from(target)) / 2.0);
+            assert_eq!(at(60.0), f64::from(target));
+            assert_eq!(at(200.0), f64::from(target));
+            for i in 1..=300 {
+                let step = at(i as f64 / 5.) - at((i - 1) as f64 / 5.);
+                assert!((0.0..=0.031).contains(&step));
+            }
+        }
+        let preset = crate::timers::DEFAULT_ALARM_FADE_IN_S;
+        let volume = crate::timers::DEFAULT_ALARM_VOLUME;
+        assert_eq!(alarm_ramp_master_pct(0., preset, volume), direct_master_pct(1));
+        assert_eq!(alarm_ramp_level(60., preset, volume), 7.);
+    }
+
+    #[test]
     fn alarm_ramp_maps_zero_to_target_master_pct() {
         assert_eq!(direct_master_pct_f(0.0), 0);
         assert_eq!(direct_master_pct_f(5.0), 55);
@@ -1612,6 +2177,18 @@ pcm.dmix_spk {
         assert_eq!(alarm_ramp_master_pct(30.0, 30, 10), 100);
         assert_eq!(alarm_ramp_master_pct(30.0, 30, 7), 75);
         assert_eq!(alarm_ramp_master_pct(0.0, 0, 8), 85);
+    }
+
+    #[test]
+    fn mini1_arg_parser_and_hardware_status_work() {
+        assert_eq!(parse_mini1_arg("mute").as_deref(), Ok("mute"));
+        assert_eq!(parse_mini1_arg("unmute").as_deref(), Ok("unmute"));
+        assert_eq!(parse_mini1_arg("20%").as_deref(), Ok("6"));
+        assert_eq!(parse_mini1_arg("100%").as_deref(), Ok("32"));
+        assert!(parse_mini1_arg("bad").is_err());
+        let st = hardware_status();
+        assert!(st["backend"].is_string());
+        assert!(st["muted"].is_boolean());
     }
 }
 
@@ -1672,9 +2249,13 @@ mod voice_step_tests {
     }
     #[test]
     fn parses_android_media_volume_output() {
-        assert_eq!(parse_android_media_volume("[v] volume is 3 in range [0..100]\n"), Some(3));
-        assert_eq!(parse_android_media_volume("[v] volume is 55 in range [0..100]"), Some(55));
-        assert_eq!(parse_android_media_volume("[v] volume is 120 in range [0..100]"), Some(100));
+        assert_eq!(parse_android_media_volume("[v] volume is 3 in range [0..100]\n"), Some((3, 0, 100)));
+        assert_eq!(parse_android_media_volume("[v] volume is 7 in range [0..15]\n"), Some((7, 0, 15)));
+        assert_eq!(parse_android_media_volume("[v] volume is 55 in range [0..100]"), Some((55, 0, 100)));
+        assert_eq!(parse_android_media_volume("[v] volume is 120 in range [0..100]"), Some((120, 0, 100)));
+        assert_eq!(android_raw_to_pct(120, 0, 100), 100);
+        assert_eq!(android_raw_to_pct(7, 0, 15), 47);
+        assert_eq!(android_pct_to_raw(47, 0, 15), 7);
         assert_eq!(parse_android_media_volume("error"), None);
     }
 
