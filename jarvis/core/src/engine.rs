@@ -895,6 +895,12 @@ fn playback_drained(playback_ends_at: Option<Instant>, now: Instant) -> bool {
     playback_ends_at.is_none_or(|end| now >= end + PLAYBACK_TAIL_GRACE)
 }
 
+/// Действительно ли сейчас из динамика звучит речь (а не просто открыт
+/// простаивающий процесс плеера между репликами в ожидании пользователя).
+fn is_playback_active(muted_input: bool, echo_active: bool) -> bool {
+    muted_input || echo_active
+}
+
 fn single_reply_drained(turn_complete: bool, since_voice: Option<Duration>) -> bool {
     match since_voice {
         Some(quiet) => quiet >= Duration::from_millis(if turn_complete { 300 } else { 750 }),
@@ -2174,7 +2180,7 @@ impl Engine {
                             }
                         }
                     }
-                    let playback_active = muted_input || playing_voice;
+                    let playback_active = is_playback_active(muted_input, proc_stats.echo_active);
                     let barge_enabled = e.store.voice_barge_in()
                         && live.as_ref().is_some_and(|session| session.voice_barge_in());
                     let closing = live.as_ref().is_some_and(|session| {
@@ -7771,6 +7777,14 @@ mod tests {
         window.stopped_with_tail(now + ms(100), super::INTERRUPT_ECHO_TAIL);
         assert!(window.muted(now + ms(219)));
         assert!(!window.muted(now + ms(221)));
+    }
+
+    #[test]
+    fn playback_active_ignores_idle_open_player() {
+        assert!(!super::is_playback_active(false, false));
+        assert!(super::is_playback_active(true, false));
+        assert!(super::is_playback_active(false, true));
+        assert!(super::is_playback_active(true, true));
     }
 
     #[tokio::test]
