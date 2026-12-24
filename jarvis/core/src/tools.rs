@@ -956,9 +956,10 @@ impl Tools {
                     snap = (ctx.user_turn)();
                 }
             }
+            let is_farewell = fastcmd::is_farewell(&snap.text);
             if snap.user_turns == 0
                 || snap.text.is_empty()
-                || snap.turn_complete
+                || (snap.turn_complete && !is_farewell)
                 || snap.since_last_user_chunk > Duration::from_secs(15)
                 || fastcmd::has_stop_negation(&snap.text)
             {
@@ -997,6 +998,18 @@ impl Tools {
                 false
             };
             if approved {
+                if is_farewell {
+                    log::info!(
+                        "end_conversation подтверждён (прощание): «{}»",
+                        crate::plugins::clip(&snap.text, 120)
+                    );
+                    (ctx.close_after_reply)();
+                    return if snap.turn_complete {
+                        "Разговор завершается после прощания. Молчи.".into()
+                    } else {
+                        "Коротко попрощайся в 1-2 слова — разговор сразу закроется после ответа.".into()
+                    };
+                }
                 log::info!(
                     "end_conversation подтверждён по реплике пользователя: «{}»",
                     crate::plugins::clip(&snap.text, 120)
@@ -1765,6 +1778,68 @@ mod tests {
         assert!(r8.starts_with("Отказ:"), "{r8}");
         assert!(!stop_fired.load(Ordering::SeqCst));
         assert_eq!(verifier_calls.load(Ordering::SeqCst), 4);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn end_conversation_accepts_farewell_even_after_turn_complete() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("jarvis-farewell-end-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store);
+
+        let snap_state = Arc::new(Mutex::new(crate::session::UserTurnSnapshot {
+            turn_id: 1,
+            text: "Давай, пока.".into(),
+            user_turns: 2,
+            turn_complete: false,
+            user_finalized: true,
+            since_last_user_chunk: Duration::from_millis(200),
+            has_recent_input: true,
+        }));
+        let close_after_fired = Arc::new(AtomicBool::new(false));
+        let stop_fired = Arc::new(AtomicBool::new(false));
+        let stop_requested = Arc::new(AtomicBool::new(false));
+
+        let _guard = tools.enter_voice_session(VoiceSessionContext {
+            close_after_reply: {
+                let cf = close_after_fired.clone();
+                Arc::new(move || cf.store(true, Ordering::SeqCst))
+            },
+            stop_session: {
+                let sf = stop_fired.clone();
+                Arc::new(move || sf.store(true, Ordering::SeqCst))
+            },
+            stop_requested: stop_requested.clone(),
+            user_turn: {
+                let s = snap_state.clone();
+                Arc::new(move || s.lock().unwrap().clone())
+            },
+            verify_stop_intent: None,
+            wake: None,
+        });
+
+        let r1 = tools.call("end_conversation", "{}").await;
+        assert!(!r1.starts_with("Отказ:"), "{r1}");
+        assert!(close_after_fired.load(Ordering::SeqCst));
+        assert!(!stop_fired.load(Ordering::SeqCst));
+        assert!(!stop_requested.load(Ordering::SeqCst));
+
+        close_after_fired.store(false, Ordering::SeqCst);
+        {
+            let mut s = snap_state.lock().unwrap();
+            s.turn_id = 2;
+            s.turn_complete = true;
+        }
+        let r2 = tools.call("end_conversation", "{}").await;
+        assert!(!r2.starts_with("Отказ:"), "{r2}");
+        assert!(close_after_fired.load(Ordering::SeqCst));
+        assert!(!stop_fired.load(Ordering::SeqCst));
+        assert!(!stop_requested.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(dir);
     }

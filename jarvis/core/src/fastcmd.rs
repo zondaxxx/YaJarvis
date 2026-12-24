@@ -1073,6 +1073,7 @@ mod tests {
     fn detects_farewells_without_false_positives() {
         for phrase in [
             "пока",
+            "Давай, пока.",
             "Джарвис, пока!",
             "ладно, пока",
             "пока пока",

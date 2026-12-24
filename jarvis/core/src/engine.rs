@@ -4056,6 +4056,18 @@ impl Engine {
                             x.dialog().unmute();
                             pre_muted = false;
                         }
+                        if fastcmd::is_farewell(&command) {
+                            log::info!("разговор: прощание «{}» — закрою после ответа", crate::plugins::clip(&command, 120));
+                            close_after_farewell = true;
+                            if close_armed_at.is_none()
+                                && (speaking
+                                    || (x.dialog().is_turn_complete()
+                                        && last_voice.is_some_and(|t| t.elapsed() < Duration::from_secs(10))))
+                            {
+                                close_armed_at = Some(last_voice.unwrap_or_else(Instant::now));
+                            }
+                            x.dialog().request_close_after_farewell();
+                        }
                     } else if let Some(question) = question {
                         pre_muted = false;
                         x.dialog().annotate("уточнение", question);
@@ -4074,7 +4086,11 @@ impl Engine {
                                 if !is_stop && fastcmd::is_farewell(&command) {
                                     log::info!("разговор: прощание «{}» — закрою после ответа", crate::plugins::clip(&command, 120));
                                     close_after_farewell = true;
-                                    if speaking && close_armed_at.is_none() {
+                                    if close_armed_at.is_none()
+                                        && (speaking
+                                            || (x.dialog().is_turn_complete()
+                                                && last_voice.is_some_and(|t| t.elapsed() < Duration::from_secs(10))))
+                                    {
                                         close_armed_at = Some(last_voice.unwrap_or_else(Instant::now));
                                     }
                                     x.dialog().request_close_after_farewell();
