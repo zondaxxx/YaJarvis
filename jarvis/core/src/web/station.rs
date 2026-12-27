@@ -170,12 +170,27 @@ pub async fn action(State(app): State<super::App>, Json(body): Json<Value>) -> R
             );
         }
     };
-    let is_gaming = body.get("action").and_then(Value::as_str) == Some("scene")
-        && body.get("op").and_then(Value::as_str) == Some("gaming");
+    let action_kind = body.get("action").and_then(Value::as_str);
+    let op_kind = body.get("op").and_then(Value::as_str);
+    let is_gaming = action_kind == Some("scene") && op_kind == Some("gaming");
+    let is_pc_or_morning = action_kind == Some("scene") && matches!(op_kind, Some("pc_mode" | "morning"));
+    let is_sleep = action_kind == Some("scene") && op_kind == Some("sleep");
     let (code, val) = if is_gaming {
         let ((code, val), _) = tokio::join!(
             post_action_with(&base, &token, body),
             crate::tools::enable_gaming_podsvetka(&app.plugins)
+        );
+        (code, val)
+    } else if is_pc_or_morning {
+        let ((code, val), _) = tokio::join!(
+            post_action_with(&base, &token, body),
+            crate::tools::set_room_lights(&app.plugins, true)
+        );
+        (code, val)
+    } else if is_sleep {
+        let ((code, val), _) = tokio::join!(
+            post_action_with(&base, &token, body),
+            crate::tools::set_room_lights(&app.plugins, false)
         );
         (code, val)
     } else {

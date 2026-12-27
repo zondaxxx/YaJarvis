@@ -808,7 +808,7 @@ impl Tools {
             );
         }
         let station_line = if crate::web::station::is_available() {
-            "\nСтанция Макс подключена к LG ТВ по HDMI 1 (а на HDMI 2 подключена PlayStation) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Музыку по умолчанию всегда включай в Spotify через station_control: конкретный трек/артист — spotify_play (короткий query 2-5 слов), музыка по настроению/занятию/жанру («музыка для секса», «для сна», «романтическая музыка») — spotify_playlist (короткий query 2-4 слова без запятых и описаний), «Моя волна»/DJ — spotify_dj; ytmusic_play вызывай ТОЛЬКО если явно попросили YouTube Music. Телевизором и HDMI-входами (вкл/выкл ТВ, переключить на PlayStation/HDMI 2 или Станцию/HDMI 1, громкость ТВ, усыпить PS) управляй через station_control (tv_control). При фразе «режим игры» / «игровой режим» вызывай station_control(action=\"scene\", scene=\"gaming\") — он сам включит ТВ, PlayStation (HDMI 2), подсветку комнаты, волну DJ в Spotify и геймпад на матрице. При фразе «выключи игровой режим» / «я закончил играть» вызывай station_control(action=\"scene\", scene=\"gaming_off\") — НЕ выключай свет/подсветку и НЕ останавливай музыку, а после вызова спроси пользователя про телевизор (выключить или переключить на Станцию). При фразе «режим ПК» / «за комп» вызывай station_control(action=\"scene\", scene=\"pc_mode\"). При «спокойной ночи» / «я спать» вызывай station_control(action=\"scene\", scene=\"sleep\"). При «доброе утро» вызывай station_control(action=\"scene\", scene=\"morning\") и коротко озвучь полученную сводку погоды и курсов. Для «выключи комп/ТВ/музыку через N минут» вызывай station_control(action=\"sleep_timer\", op=\"set\"|\"status\"|\"cancel\", minutes=..., target=\"music\"|\"tv\"|\"pc\"|\"all\"). Для управления Windows ПК (разбудить, выключить, открыть Discord/Steam/Spotify/браузер, переключить наушники/колонки, громкость/медиа на ПК) вызывай station_control(action=\"pc_control\", ...). Для фильмов («найди на лампа фильм …»), ТВ-приложений, пульта, других сценариев и подсветки/матрицы тоже всегда вызывай station_control."
+            "\nСтанция Макс подключена к LG ТВ по HDMI 1 (а на HDMI 2 подключена PlayStation) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Музыку по умолчанию всегда включай в Spotify через station_control: конкретный трек/артист — spotify_play (короткий query 2-5 слов), музыка по настроению/занятию/жанру («музыка для секса», «для сна», «романтическая музыка») — spotify_playlist (короткий query 2-4 слова без запятых и описаний), «Моя волна»/DJ — spotify_dj; ytmusic_play вызывай ТОЛЬКО если явно попросили YouTube Music. Телевизором и HDMI-входами (вкл/выкл ТВ, переключить на PlayStation/HDMI 2 или Станцию/HDMI 1, громкость ТВ, усыпить PS) управляй через station_control (tv_control). При фразе «режим игры» / «игровой режим» вызывай station_control(action=\"scene\", scene=\"gaming\") — он сам включит ТВ, PlayStation (HDMI 2), подсветку комнаты, волну DJ в Spotify и геймпад на матрице. При фразе «выключи игровой режим» / «я закончил играть» вызывай station_control(action=\"scene\", scene=\"gaming_off\") — НЕ выключай свет/подсветку и НЕ останавливай музыку, а после вызова спроси пользователя про телевизор (выключить или переключить на Станцию). При фразе «режим ПК» / «за комп» вызывай station_control(action=\"scene\", scene=\"pc_mode\"). При «спокойной ночи» / «я спать» вызывай station_control(action=\"scene\", scene=\"sleep\"). При «доброе утро» вызывай station_control(action=\"scene\", scene=\"morning\") и коротко озвучь полученную сводку погоды и курсов. Для «выключи комп/ТВ/музыку через N минут» вызывай station_control(action=\"sleep_timer\", op=\"set\"|\"status\"|\"cancel\", minutes=..., target=\"music\"|\"tv\"|\"pc\"|\"all\"). Для управления Windows ПК (разбудить, выключить, «что на компе?» → command=\"status\", выключить мониторы → command=\"monitors_off\", свернуть всё → command=\"minimize\", список игр Steam → command=\"steam_list\", запустить игру в Steam → command=\"steam_launch\" с названием в query, открыть Discord/Steam/Spotify/браузер, переключить наушники/колонки, громкость/медиа на ПК) вызывай station_control(action=\"pc_control\", ...). Для фильмов («найди на лампа фильм …»), ТВ-приложений, пульта, других сценариев и подсветки/матрицы тоже всегда вызывай station_control."
         } else {
             ""
         };
@@ -2495,6 +2495,10 @@ mod tests {
             json!({"action": "pc", "op": "run", "target": "pc", "command": "audio_headphones"})
         );
         assert_eq!(
+            build_station_payload(&json!({"action": "pc_control", "target": "pc", "command": "steam_launch", "query": "Dota 2"})).unwrap(),
+            json!({"action": "pc", "op": "run", "target": "pc", "command": "steam_launch", "text": "Dota 2"})
+        );
+        assert_eq!(
             build_station_payload(&json!({"action": "tv_control", "op": "ps_standby"})).unwrap(),
             json!({"action": "tv", "op": "cec_ps_standby"})
         );
@@ -2923,6 +2927,11 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
             }
             if !command.is_empty() {
                 m.insert("command".into(), json!(command));
+            }
+            let text_arg = field("text");
+            let game_text = if !text_arg.is_empty() { text_arg } else { field("query") };
+            if !game_text.is_empty() {
+                m.insert("text".into(), json!(game_text));
             }
             Ok(Value::Object(m))
         }

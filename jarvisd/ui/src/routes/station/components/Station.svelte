@@ -51,6 +51,7 @@
   import { api, toast } from "#helpers/core.js";
   import LightsSection from "./LightsSection.svelte";
   import MediaSection from "./MediaSection.svelte";
+  import PcAndAutomationSection from "./PcAndAutomationSection.svelte";
   import TvAndSpottersSection from "./TvAndSpottersSection.svelte";
   import styles from "./Station.module.css";
 
@@ -255,6 +256,7 @@
   </section>
 
   <MediaSection {data} {busy} {runAction} {setBusyInput} />
+  <PcAndAutomationSection {data} {busy} {runAction} {setBusyInput} />
   <LightsSection {data} {busy} {runAction} {setBusyInput} />
   <TvAndSpottersSection {data} {busy} {runAction} {setBusyInput} />
 {/if}
