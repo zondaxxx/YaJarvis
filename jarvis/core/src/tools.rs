@@ -808,7 +808,7 @@ impl Tools {
             );
         }
         let station_line = if crate::web::station::is_available() {
-            "\nСтанция Макс подключена к LG ТВ по HDMI 1 (а на HDMI 2 подключена PlayStation) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Музыку по умолчанию всегда включай в Spotify через station_control: конкретный трек/артист — spotify_play (короткий query 2-5 слов), музыка по настроению/занятию/жанру («музыка для секса», «для сна», «романтическая музыка») — spotify_playlist (короткий query 2-4 слова без запятых и описаний), «Моя волна»/DJ — spotify_dj; ytmusic_play вызывай ТОЛЬКО если явно попросили YouTube Music. Телевизором и HDMI-входами (вкл/выкл ТВ, переключить на PlayStation/HDMI 2 или Станцию/HDMI 1, громкость ТВ, усыпить PS) управляй через station_control (tv_control). При фразе «режим игры» / «игровой режим» вызывай station_control(action=\"scene\", scene=\"gaming\") — он сам включит ТВ, PlayStation (HDMI 2), подсветку комнаты, волну DJ в Spotify и геймпад на матрице. При фразе «выключи игровой режим» / «я закончил играть» вызывай station_control(action=\"scene\", scene=\"gaming_off\") — НЕ выключай свет/подсветку и НЕ останавливай музыку, а после вызова спроси пользователя про телевизор (выключить или переключить на Станцию). Для фильмов («найди на лампа фильм …»), ТВ-приложений, пульта, других сценариев и подсветки/матрицы тоже всегда вызывай station_control."
+            "\nСтанция Макс подключена к LG ТВ по HDMI 1 (а на HDMI 2 подключена PlayStation) и оснащена 25×16 LED-матрицей и 24-LED кольцом. Музыку по умолчанию всегда включай в Spotify через station_control: конкретный трек/артист — spotify_play (короткий query 2-5 слов), музыка по настроению/занятию/жанру («музыка для секса», «для сна», «романтическая музыка») — spotify_playlist (короткий query 2-4 слова без запятых и описаний), «Моя волна»/DJ — spotify_dj; ytmusic_play вызывай ТОЛЬКО если явно попросили YouTube Music. Телевизором и HDMI-входами (вкл/выкл ТВ, переключить на PlayStation/HDMI 2 или Станцию/HDMI 1, громкость ТВ, усыпить PS) управляй через station_control (tv_control). При фразе «режим игры» / «игровой режим» вызывай station_control(action=\"scene\", scene=\"gaming\") — он сам включит ТВ, PlayStation (HDMI 2), подсветку комнаты, волну DJ в Spotify и геймпад на матрице. При фразе «выключи игровой режим» / «я закончил играть» вызывай station_control(action=\"scene\", scene=\"gaming_off\") — НЕ выключай свет/подсветку и НЕ останавливай музыку, а после вызова спроси пользователя про телевизор (выключить или переключить на Станцию). При фразе «режим ПК» / «за комп» вызывай station_control(action=\"scene\", scene=\"pc_mode\"). При «спокойной ночи» / «я спать» вызывай station_control(action=\"scene\", scene=\"sleep\"). При «доброе утро» вызывай station_control(action=\"scene\", scene=\"morning\") и коротко озвучь полученную сводку погоды и курсов. Для «выключи комп/ТВ/музыку через N минут» вызывай station_control(action=\"sleep_timer\", op=\"set\"|\"status\"|\"cancel\", minutes=..., target=\"music\"|\"tv\"|\"pc\"|\"all\"). Для управления Windows ПК (разбудить, выключить, открыть Discord/Steam/Spotify/браузер, переключить наушники/колонки, громкость/медиа на ПК) вызывай station_control(action=\"pc_control\", ...). Для фильмов («найди на лампа фильм …»), ТВ-приложений, пульта, других сценариев и подсветки/матрицы тоже всегда вызывай station_control."
         } else {
             ""
         };
@@ -1583,10 +1583,23 @@ impl Tools {
             };
             let is_gaming = payload["action"] == "scene" && payload["op"] == "gaming";
             let is_gaming_off = payload["action"] == "scene" && payload["op"] == "gaming_off";
-            let (station_res, podsvetka_res) = if is_gaming {
+            let is_pc_mode = payload["action"] == "scene" && payload["op"] == "pc_mode";
+            let is_morning = payload["action"] == "scene" && payload["op"] == "morning";
+            let is_sleep = payload["action"] == "scene" && payload["op"] == "sleep";
+            let (station_res, ha_res) = if is_gaming {
                 tokio::join!(
                     crate::web::station::call_action(payload),
                     enable_gaming_podsvetka(&self.host)
+                )
+            } else if is_pc_mode || is_morning {
+                tokio::join!(
+                    crate::web::station::call_action(payload),
+                    set_room_lights(&self.host, true)
+                )
+            } else if is_sleep {
+                tokio::join!(
+                    crate::web::station::call_action(payload),
+                    set_room_lights(&self.host, false)
                 )
             } else {
                 (crate::web::station::call_action(payload).await, None)
@@ -1598,8 +1611,8 @@ impl Tools {
                         format!(
                             "{msg}. Коротко подтверди, что PlayStation отправлена в покой, матрица возвращена в обычный режим, а музыка и подсветка оставлены — и ОБЯЗАТЕЛЬНО спроси у пользователя, что сделать с телевизором (выключить, переключить на Станцию или оставить)."
                         )
-                    } else if let Some(ha_msg) = podsvetka_res {
-                        log::info!("gaming подсветка HA → {ha_msg}");
+                    } else if let Some(ha_msg) = ha_res {
+                        log::info!("scene свет HA → {ha_msg}");
                         format!("{msg}; {ha_msg}. Коротко подтверди пользователю.")
                     } else {
                         format!("{msg}. Коротко подтверди пользователю.")
@@ -2462,6 +2475,26 @@ mod tests {
             json!({"action": "scene", "op": "gaming_off"})
         );
         assert_eq!(
+            build_station_payload(&json!({"action": "scene", "scene": "pc_mode"})).unwrap(),
+            json!({"action": "scene", "op": "pc_mode"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "sleep_timer", "op": "set", "minutes": 30, "target": "pc,music"})).unwrap(),
+            json!({"action": "sleep_timer", "op": "set", "minutes": 30, "target": "pc,music"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "sleep_timer"})).unwrap(),
+            json!({"action": "sleep_timer", "op": "status"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "sleep_timer", "minutes": 0})).unwrap(),
+            json!({"action": "sleep_timer", "op": "cancel", "minutes": 0})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "pc_control", "target": "pc", "command": "audio_headphones"})).unwrap(),
+            json!({"action": "pc", "op": "run", "target": "pc", "command": "audio_headphones"})
+        );
+        assert_eq!(
             build_station_payload(&json!({"action": "tv_control", "op": "ps_standby"})).unwrap(),
             json!({"action": "tv", "op": "cec_ps_standby"})
         );
@@ -2670,6 +2703,21 @@ pub(crate) async fn enable_gaming_podsvetka(host: &crate::plugins::Host) -> Opti
     .await
 }
 
+pub(crate) async fn set_room_lights(host: &crate::plugins::Host, turn_on: bool) -> Option<String> {
+    let act = if turn_on { "turn_on" } else { "turn_off" };
+    let pod = format!(r#"{{"action":"{act}","entity_id":"light.komnata_podsvetka"}}"#);
+    let lamp = format!(r#"{{"action":"{act}","entity_id":"light.komnata_nastolnaia_lampa"}}"#);
+    let (r1, r2) = tokio::join!(
+        host.call_tool("home_assistant", &pod),
+        host.call_tool("home_assistant", &lamp)
+    );
+    match (r1, r2) {
+        (Some(a), Some(b)) => Some(format!("свет: {a}; {b}")),
+        (Some(a), None) | (None, Some(a)) => Some(format!("свет: {a}")),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
     let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let act = field("action");
@@ -2777,10 +2825,16 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
         }
         "scene" => {
             let sc = field("scene");
-            if !matches!(sc.as_str(), "cinema" | "gaming" | "gaming_off" | "sleep" | "morning" | "work" | "pomodoro" | "weather") {
+            if !matches!(sc.as_str(), "cinema" | "gaming" | "gaming_off" | "pc_mode" | "sleep" | "morning" | "work" | "pomodoro" | "weather") {
                 return Err("Неизвестный сценарий комнаты.".into());
             }
-            Ok(json!({"action": "scene", "op": sc}))
+            let mut m = serde_json::Map::new();
+            m.insert("action".into(), json!("scene"));
+            m.insert("op".into(), json!(sc));
+            if let Some(mins) = a.get("minutes").and_then(Value::as_i64) {
+                m.insert("minutes".into(), json!(mins.clamp(1, 480)));
+            }
+            Ok(Value::Object(m))
         }
         "matrix" => {
             let preset = field("gif_preset");
@@ -2869,6 +2923,31 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
             }
             if !command.is_empty() {
                 m.insert("command".into(), json!(command));
+            }
+            Ok(Value::Object(m))
+        }
+        "sleep_timer" => {
+            let mins_opt = a.get("minutes").and_then(Value::as_i64);
+            let op_raw = field("op");
+            let op = if !op_raw.is_empty() {
+                op_raw
+            } else if let Some(m) = mins_opt {
+                if m == 0 { "cancel".into() } else { "set".into() }
+            } else {
+                "status".into()
+            };
+            if !matches!(op.as_str(), "set" | "status" | "cancel") {
+                return Err("Укажи op для sleep_timer: set, status или cancel.".into());
+            }
+            let mut m = serde_json::Map::new();
+            m.insert("action".into(), json!("sleep_timer"));
+            m.insert("op".into(), json!(op));
+            if let Some(mins) = mins_opt {
+                m.insert("minutes".into(), json!(mins.clamp(0, 480)));
+            }
+            let target = field("target");
+            if !target.is_empty() {
+                m.insert("target".into(), json!(target));
             }
             Ok(Value::Object(m))
         }
