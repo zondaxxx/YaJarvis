@@ -1363,6 +1363,22 @@ impl Drop for WakeRecording {
     }
 }
 
+fn failure_matrix_banner(kind: crate::voice_error::FailureKind) -> &'static str {
+    use crate::voice_error::FailureKind;
+    match kind {
+        FailureKind::VpnBlocked => "NO VPN",
+        FailureKind::NetworkError | FailureKind::RtcConnect => "NO NET",
+        FailureKind::AuthInvalid | FailureKind::AccessDenied | FailureKind::MissingConfig => "NO KEY",
+        FailureKind::QuotaMinute
+        | FailureKind::QuotaDaily
+        | FailureKind::QuotaUnknown
+        | FailureKind::BillingRequired
+        | FailureKind::ChatGptVoiceLimit => "QUOTA",
+        FailureKind::RegionBlocked => "REGION",
+        _ => "VOICE ERR",
+    }
+}
+
 impl Engine {
     pub fn recording_word(self: &Arc<Self>) -> WakeRecording {
         self.recording_word.store(true, Ordering::Release);
@@ -1961,7 +1977,7 @@ impl Engine {
                         e.leds.hear(peak(&raw) / 9000.0);
                     }
                     let now_mic = Instant::now();
-                    if heard || peak(&raw) >= CMD_SPOT_WAKE_PEAK {
+                    if !mic_muted && (heard || peak(&raw) >= CMD_SPOT_WAKE_PEAK) {
                         cmd_spot_sound_until = Some(now_mic + CMD_SPOT_IDLE_HOLD);
                     }
                     if let Some(c) = e.cmds.get() {
@@ -1969,15 +1985,15 @@ impl Engine {
                         let always_spot = busy
                             || live.is_some()
                             || e.music_playing()
-                            || e.music.paused_recently()
-                            || e.station_media_playing()
-                            || e.station_media_paused()
                             || e.timers.is_ringing()
                             || e.saying.load(Ordering::Relaxed)
                             || e.player.playing();
                         let idle_allowed = offline_home
+                            || e.music.paused_recently()
+                            || e.station_media_playing()
+                            || e.station_media_paused()
                             || (e.store.wake_enabled() && e.host.wake_access_active.load(Ordering::Acquire));
-                        if should_feed_cmd_spotter(always_spot, idle_allowed, cmd_spot_sound_until, now_mic) {
+                        if !mic_muted && should_feed_cmd_spotter(always_spot, idle_allowed, cmd_spot_sound_until, now_mic) {
                             if let Some(m) = multi.as_deref() {
                                 c.feed(&m.iter().map(|f| f[0]).collect::<Vec<i16>>());
                                 cmd_spot_was_idle = false;
@@ -4190,7 +4206,13 @@ impl Engine {
             return;
         }
         self.leds.flash_error();
+        crate::web::station::flash_matrix_banner(failure_matrix_banner(failure.kind), "ef4444", 5);
         if !self.store.with(|s| s.voice_error_alice) {
+            return;
+        }
+        if self.store.with(|s| s.standalone_no_alice) {
+            log::info!("диагностика голоса: режим без Алисы — баннер и локальный сигнал");
+            self.earcon(false);
             return;
         }
         if self.store.is_night() {
@@ -5453,7 +5475,11 @@ impl Engine {
             quiet();
             log::info!("Джарвис: «{text}» → {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
             note(r.route, &r.answer);
-            if !r.ok {
+            if r.ok {
+                if let Some((label, color)) = home_banner_for(&cmd) {
+                    crate::web::station::flash_matrix_banner(label, color, 3);
+                }
+            } else {
                 self.leds.flash_error();
             }
             if r.ok && r.silent {
@@ -7785,6 +7811,28 @@ mod tests {
         assert!(super::is_playback_active(true, false));
         assert!(super::is_playback_active(false, true));
         assert!(super::is_playback_active(true, true));
+    }
+
+    #[test]
+    fn failure_banner_maps_known_kinds() {
+        use crate::voice_error::FailureKind;
+        assert_eq!(super::failure_matrix_banner(FailureKind::VpnBlocked), "NO VPN");
+        assert_eq!(super::failure_matrix_banner(FailureKind::NetworkError), "NO NET");
+        assert_eq!(super::failure_matrix_banner(FailureKind::RtcConnect), "NO NET");
+        assert_eq!(super::failure_matrix_banner(FailureKind::AuthInvalid), "NO KEY");
+        assert_eq!(super::failure_matrix_banner(FailureKind::QuotaDaily), "QUOTA");
+        assert_eq!(super::failure_matrix_banner(FailureKind::RegionBlocked), "REGION");
+        assert_eq!(super::failure_matrix_banner(FailureKind::StreamDropped), "VOICE ERR");
+    }
+
+    #[test]
+    fn cmd_spotter_sleeps_when_quiet_and_wakes_on_sound() {
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert!(!super::should_feed_cmd_spotter(false, true, None, now));
+        assert!(!super::should_feed_cmd_spotter(false, true, Some(now - ms(1)), now));
+        assert!(super::should_feed_cmd_spotter(false, true, Some(now + ms(500)), now));
+        assert!(super::should_feed_cmd_spotter(true, false, None, now));
     }
 
     #[tokio::test]
