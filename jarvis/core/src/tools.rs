@@ -2505,6 +2505,30 @@ mod tests {
             build_station_payload(&json!({"action": "matrix", "gif_preset": "fire"})).unwrap(),
             json!({"action": "matrix", "op": "gif_preset", "text": "fire"})
         );
+        assert_eq!(
+            build_station_payload(&json!({"action": "matrix", "mode": "rain"})).unwrap(),
+            json!({"action": "matrix", "op": "set", "mode": "rain"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "matrix", "mode": "snake"})).unwrap(),
+            json!({"action": "matrix", "op": "set", "mode": "snake"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "pc_control", "target": "комп"})).unwrap(),
+            json!({"action": "pc", "op": "wake", "target": "комп"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "pc_control", "op": "run", "target": "комп", "command": "sleep"})).unwrap(),
+            json!({"action": "pc", "op": "run", "target": "комп", "command": "sleep"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "monitor", "op": "refresh"})).unwrap(),
+            json!({"action": "monitor", "op": "refresh"})
+        );
+        assert_eq!(
+            build_station_payload(&json!({"action": "presence"})).unwrap(),
+            json!({"action": "presence", "op": "status"})
+        );
     }
 
     #[tokio::test]
@@ -2821,6 +2845,42 @@ pub(crate) fn build_station_payload(a: &Value) -> Result<Value, String> {
             let snd = if sound.is_empty() { "chime" } else { sound.as_str() };
             Ok(json!({"action": "alert", "text": t, "duration": 10, "ring_color": "38bdf8", "sound": snd}))
         }
+        "pc_control" => {
+            let target = field("target");
+            let command = field("command");
+            let op_raw = field("op");
+            let op = if !op_raw.is_empty() {
+                op_raw
+            } else if !command.is_empty() {
+                "run".into()
+            } else if !target.is_empty() {
+                "wake".into()
+            } else {
+                "list".into()
+            };
+            if !matches!(op.as_str(), "wake" | "run" | "list" | "scan") {
+                return Err("Укажи op для pc_control: wake, run, list или scan.".into());
+            }
+            let mut m = serde_json::Map::new();
+            m.insert("action".into(), json!("pc"));
+            m.insert("op".into(), json!(op));
+            if !target.is_empty() {
+                m.insert("target".into(), json!(target));
+            }
+            if !command.is_empty() {
+                m.insert("command".into(), json!(command));
+            }
+            Ok(Value::Object(m))
+        }
+        "monitor" => {
+            let op_raw = field("op");
+            let op = if op_raw.is_empty() { "status" } else { op_raw.as_str() };
+            if !matches!(op, "status" | "refresh") {
+                return Err("Укажи op для monitor: status или refresh.".into());
+            }
+            Ok(json!({"action": "monitor", "op": op}))
+        }
+        "presence" => Ok(json!({"action": "presence", "op": "status"})),
         _ => Err("Неизвестное действие station_control.".into()),
     }
 }
